@@ -1391,6 +1391,10 @@ mod tests {
         assert!(config.data_labels_always_visible);
         assert_eq!(config.scripted.rsi_period, 9);
         assert!(!config.cvd.show_change_bars);
+        // Retired candle/reset fields must not opt old layouts into the
+        // native CVD: they keep the upstream line without reset.
+        assert_eq!(config.cvd, crate::chart::kline::CvdConfig::default());
+        assert!(!config.cvd.uses_native());
         let saved = serde_json::to_value(config).unwrap();
         assert!(saved.get("smc").is_none());
         assert!(saved["cvd"].get("reset").is_none());

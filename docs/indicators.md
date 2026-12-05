@@ -19,13 +19,20 @@ Saved-state recovery validates indicator IDs through their deserializer, so addi
 
 ## CVD and retired settings
 
-CVD executes the unchanged upstream `data/indicators/sources/cumulative-volume-delta.ind`. It accumulates buy minus sell volume over loaded history, draws a line by default and optionally draws per-bar change bars. Those bars have an independent scale and render behind the cumulative line. There is no daily reset and no inferred OHLC candle. Directional exchange volumes are preferred; complete trade-derived volume can supply venues without it, while only the live bar may use partial execution coverage. Missing directional data is not fabricated as zero.
+By default CVD executes the unchanged upstream `data/indicators/sources/cumulative-volume-delta.ind`. It accumulates buy minus sell volume over loaded history, draws a line and optionally draws per-bar change bars. Those bars have an independent scale and render behind the cumulative series. Directional exchange volumes are preferred; complete trade-derived volume can supply venues without it, while only the live bar may use partial execution coverage. Missing directional data is not fabricated as zero.
 
-Old CVD IDs stay valid. Old candle, wick and reset options are ignored; the upstream input defaults to change bars off. Smart Money Concepts has been removed from discovery, runtime and settings. Loading an old SMC selection recovers the rest of the layout and excludes only that retired indicator.
+Two opt-in settings switch to the native computation in `data/src/chart/kline/cvd.rs`:
+
+- **Style: Candles** draws body-only candles. The open is the cumulative value before the bar and the close the value after it. Footprint data is grouped by price, not time, so intrabar extremes are unknown and no wick is inferred.
+- **Reset: Every session (00:00 UTC)** restarts accumulation from zero at the first bar opening on a new UTC day, even when the bars around midnight are gaps. **Never** keeps the continuous upstream behaviour.
+
+The native path uses the same directional-volume extraction and gap rules as the upstream script, and a regression test checks that its values match the script bar for bar when there is no reset. Line style without reset always runs the upstream script.
+
+The new settings are stored as `cvd.style` and `cvd.session_reset`. Old CVD IDs stay valid. The retired `render_style`, `reset`, `show_wicks` and `line_width` fields of older layouts are still ignored, so loading such a layout keeps the upstream line without reset; users opt into candles or reset again explicitly. Smart Money Concepts has been removed from discovery, runtime and settings. Loading an old SMC selection recovers the rest of the layout and excludes only that retired indicator.
 
 ## Verification
 
-Run the repository quality gate with all features and targets. Additional regressions cover catalog completeness, market lists, upstream CVD values across midnight, repeated live previews, corrections, missing directional volume, configuration changes, state recovery, search, activation idempotence and safe panel ordering.
+Run the repository quality gate with all features and targets. Additional regressions cover catalog completeness, market lists, upstream CVD values across midnight, native CVD reset and parity with the upstream script, repeated live previews, corrections, missing directional volume, configuration changes, state recovery, search, activation idempotence and safe panel ordering.
 
 ```powershell
 cargo fmt --all -- --check
