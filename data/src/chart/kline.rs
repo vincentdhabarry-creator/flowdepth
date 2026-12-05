@@ -1003,10 +1003,13 @@ pub enum SessionProfileMode {
     #[default]
     Volume,
     Delta,
+    /// Split view: signed delta bars extend left of the profile axis and
+    /// volume bars extend right of it.
+    DeltaVolume,
 }
 
 impl SessionProfileMode {
-    pub const ALL: [Self; 2] = [Self::Volume, Self::Delta];
+    pub const ALL: [Self; 3] = [Self::Volume, Self::Delta, Self::DeltaVolume];
 }
 
 impl std::fmt::Display for SessionProfileMode {
@@ -1014,6 +1017,7 @@ impl std::fmt::Display for SessionProfileMode {
         f.write_str(match self {
             Self::Volume => "Volume",
             Self::Delta => "Delta",
+            Self::DeltaVolume => "Delta | Volume",
         })
     }
 }
@@ -1801,6 +1805,37 @@ impl NPoc {
 
     pub fn unfilled(&mut self) {
         *self = NPoc::Naked;
+    }
+}
+
+#[cfg(test)]
+mod session_profile_mode_tests {
+    use super::*;
+
+    #[test]
+    fn all_modes_include_delta_volume_split() {
+        assert!(SessionProfileMode::ALL.contains(&SessionProfileMode::DeltaVolume));
+        assert_eq!(
+            SessionProfileMode::DeltaVolume.to_string(),
+            "Delta | Volume"
+        );
+    }
+
+    #[test]
+    fn every_mode_round_trips_through_serde() {
+        for mode in SessionProfileMode::ALL {
+            let json = serde_json::to_string(&mode).expect("serialize mode");
+            let parsed: SessionProfileMode = serde_json::from_str(&json).expect("deserialize mode");
+            assert_eq!(parsed, mode);
+        }
+    }
+
+    #[test]
+    fn existing_serialized_modes_still_load() {
+        let volume: SessionProfileMode = serde_json::from_str("\"Volume\"").expect("volume");
+        let delta: SessionProfileMode = serde_json::from_str("\"Delta\"").expect("delta");
+        assert_eq!(volume, SessionProfileMode::Volume);
+        assert_eq!(delta, SessionProfileMode::Delta);
     }
 }
 
