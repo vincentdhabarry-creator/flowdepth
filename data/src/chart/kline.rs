@@ -1831,6 +1831,80 @@ mod session_profile_mode_tests {
     }
 
     #[test]
+    fn delta_volume_wire_name_is_stable() {
+        // Saved layouts persist this exact string; renaming the variant would
+        // silently break them.
+        assert_eq!(
+            serde_json::to_string(&SessionProfileMode::DeltaVolume).unwrap(),
+            "\"DeltaVolume\""
+        );
+    }
+
+    #[test]
+    fn legacy_session_profile_layouts_keep_their_mode() {
+        let legacy: Config = serde_json::from_str(
+            r#"{"session_volume_profile":{"enabled":true,"mode":"Delta","width_percent":40.0}}"#,
+        )
+        .expect("legacy kline config");
+        assert_eq!(
+            legacy.session_volume_profile.mode,
+            SessionProfileMode::Delta
+        );
+        assert!(legacy.session_volume_profile.enabled);
+        assert_eq!(legacy.session_volume_profile.width_percent, 40.0);
+
+        let without_mode: SessionVolumeProfileConfig =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("config without mode");
+        assert_eq!(without_mode.mode, SessionProfileMode::Volume);
+    }
+
+    #[test]
+    fn legacy_fixed_range_profile_drawings_keep_their_mode() {
+        let mut style = serde_json::to_value(drawing::DrawingStyle::default()).unwrap();
+        style["fixed_range_volume_profile"]["mode"] = serde_json::json!("Delta");
+        let decoded: drawing::DrawingStyle = serde_json::from_value(style).unwrap();
+        assert_eq!(
+            decoded.fixed_range_volume_profile.mode,
+            SessionProfileMode::Delta
+        );
+
+        let without_mode: drawing::FixedRangeVolumeProfileConfig =
+            serde_json::from_str(r#"{"width_percent":50.0}"#).expect("config without mode");
+        assert_eq!(without_mode.mode, SessionProfileMode::Volume);
+    }
+
+    #[test]
+    fn delta_volume_mode_round_trips_through_saved_configs() {
+        let config = Config {
+            session_volume_profile: SessionVolumeProfileConfig {
+                mode: SessionProfileMode::DeltaVolume,
+                ..SessionVolumeProfileConfig::default()
+            },
+            ..Config::default()
+        };
+        let decoded: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.session_volume_profile.mode,
+            SessionProfileMode::DeltaVolume
+        );
+
+        let style = drawing::DrawingStyle {
+            fixed_range_volume_profile: drawing::FixedRangeVolumeProfileConfig {
+                mode: SessionProfileMode::DeltaVolume,
+                ..drawing::FixedRangeVolumeProfileConfig::default()
+            },
+            ..drawing::DrawingStyle::default()
+        };
+        let decoded: drawing::DrawingStyle =
+            serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+        assert_eq!(
+            decoded.fixed_range_volume_profile.mode,
+            SessionProfileMode::DeltaVolume
+        );
+    }
+
+    #[test]
     fn existing_serialized_modes_still_load() {
         let volume: SessionProfileMode = serde_json::from_str("\"Volume\"").expect("volume");
         let delta: SessionProfileMode = serde_json::from_str("\"Delta\"").expect("delta");
