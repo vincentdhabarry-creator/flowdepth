@@ -101,7 +101,7 @@ pub const DEFINITIONS: &[Definition] = &[
     define!(
         CumulativeDelta,
         "CVD",
-        "Cumulative Volume Delta: continuous buy volume minus sell volume across the loaded history.",
+        "Cumulative Volume Delta: buy volume minus sell volume across the loaded history, as a line or candles, with an optional 00:00 UTC session reset.",
         OrderFlow,
         Delta,
         Runtime::Scripted(ScriptKind::Cvd),

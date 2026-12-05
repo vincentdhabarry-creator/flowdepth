@@ -1,6 +1,6 @@
 //! Bridge to the upstream indicator engine. The last bar is always a preview:
 //! repeated live updates must not advance EMA/RSI state more than once per bar.
-use super::{CvdConfig, KlineDataPoint, TradeCoverage};
+use super::{CvdConfig, KlineDataPoint};
 use crate::chart::{BasisSeries, PlotData};
 use exchange::Kline;
 use indicator_engine::{
@@ -105,6 +105,17 @@ impl ScriptKind {
     }
 }
 
+/// Line width the upstream CVD script assigns to its cumulative line, so the
+/// native CVD line looks identical.
+pub fn cvd_line_width() -> f32 {
+    PROGRAMS[ScriptKind::Cvd as usize]
+        .descriptor
+        .plots
+        .iter()
+        .find(|plot| plot.id == "value")
+        .map_or(1.0, |plot| plot.width)
+}
+
 pub struct ScriptedSeries {
     kind: ScriptKind,
     config: ScriptedConfig,
@@ -160,13 +171,8 @@ impl ScriptedSeries {
         let mut bar = dp.kline;
         if self.is_cvd()
             && bar.volume.buy_sell().is_none()
-            && !dp.footprint.trades.is_empty()
-            && (dp.trade_coverage == TradeCoverage::Complete || current)
+            && let Some((buy, sell)) = super::cvd::directional_volume(dp, current)
         {
-            let (buy, sell) = dp.footprint.trades.values().fold(
-                (exchange::unit::Qty::ZERO, exchange::unit::Qty::ZERO),
-                |(buy, sell), trades| (buy + trades.buy_qty, sell + trades.sell_qty),
-            );
             bar.volume = exchange::Volume::BuySell(buy, sell);
         }
         bar
@@ -391,6 +397,7 @@ mod tests {
         let mut series = ScriptedSeries::new(ScriptKind::Cvd);
         series.configure_cvd(CvdConfig {
             show_change_bars: true,
+            ..CvdConfig::default()
         });
         series.sync_bars(TimeOrTick::Time, &source);
         for (index, expected) in [5.0, 0.0, 9.0].iter().enumerate() {
@@ -413,6 +420,51 @@ mod tests {
         assert_matches_replay(&series, &source);
     }
     #[test]
+    fn native_cvd_without_reset_matches_upstream_script_on_every_bar() {
+        use super::super::cvd::{CvdInput, CvdReset, accumulate};
+        let mut source = bars()[..8].to_vec();
+        let deltas = [
+            Some((8.0, 3.0)),
+            None,
+            Some((2.0, 7.0)),
+            Some((10.0, 1.0)),
+            None,
+            Some((0.5, 0.5)),
+            Some((1.0, 6.0)),
+            Some((4.0, 2.0)),
+        ];
+        for ((key, bar), delta) in source.iter_mut().zip(deltas) {
+            // Straddle UTC midnight: upstream never resets.
+            *key += 86_100_000;
+            bar.time = (*key).into();
+            if let Some((buy, sell)) = delta {
+                bar.volume = Volume::BuySell(Qty::from_f64(buy), Qty::from_f64(sell));
+            }
+        }
+        let mut upstream = ScriptedSeries::new(ScriptKind::Cvd);
+        upstream.configure_cvd(CvdConfig {
+            show_change_bars: true,
+            ..CvdConfig::default()
+        });
+        upstream.sync_bars(TimeOrTick::Time, &source);
+        let inputs: Vec<_> = source
+            .iter()
+            .map(|(_, bar)| CvdInput {
+                time_ms: bar.time.as_u64(),
+                delta: bar
+                    .volume
+                    .buy_sell()
+                    .map(|(buy, sell)| buy.to_f64() - sell.to_f64()),
+            })
+            .collect();
+        let native = accumulate(&inputs, CvdReset::Never);
+        for ((key, _), bar) in source.iter().zip(&native) {
+            assert_eq!(cvd_value(&upstream, *key, "value"), bar.map(|b| b.close));
+            assert_eq!(cvd_value(&upstream, *key, "change"), bar.map(|b| b.delta));
+        }
+    }
+
+    #[test]
     fn cvd_missing_directional_volume_stays_missing_and_change_bars_default_off() {
         let mut source = bars()[..3].to_vec();
         let mut series = ScriptedSeries::new(ScriptKind::Cvd);
@@ -428,6 +480,7 @@ mod tests {
         assert_eq!(cvd_value(&series, source[2].0, "change"), None);
         series.configure_cvd(CvdConfig {
             show_change_bars: true,
+            ..CvdConfig::default()
         });
         series.sync_bars(TimeOrTick::Time, &source);
         assert_eq!(cvd_value(&series, source[2].0, "change"), Some(-2.0));

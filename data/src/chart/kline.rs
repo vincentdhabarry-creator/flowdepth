@@ -8,6 +8,7 @@ use exchange::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+pub mod cvd;
 pub mod scripted;
 pub mod tpo;
 
@@ -870,11 +871,27 @@ pub struct IndicatorConfigs {
     pub gex_levels: crate::chart::gex::GexLevelsConfig,
 }
 
-/// Upstream CVD inputs. Legacy candle/reset fields are intentionally ignored.
+/// CVD panel settings.
+///
+/// The default (line, no reset) runs the unchanged upstream script. Choosing
+/// candles or a session reset opts into the native computation in
+/// [`cvd`]. The retired `render_style`, `reset`, `show_wicks` and
+/// `line_width` fields of older layouts are intentionally still ignored, so
+/// loading such a layout keeps the upstream line.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CvdConfig {
     pub show_change_bars: bool,
+    pub style: cvd::CvdStyle,
+    pub session_reset: cvd::CvdReset,
+}
+
+impl CvdConfig {
+    /// Whether these settings need the native computation instead of the
+    /// upstream script.
+    pub fn uses_native(&self) -> bool {
+        self.style != cvd::CvdStyle::Line || self.session_reset != cvd::CvdReset::Never
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Deserialize, Serialize)]

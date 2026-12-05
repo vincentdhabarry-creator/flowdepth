@@ -10,6 +10,7 @@ use exchange::{Kline, Timeframe, Trade, UnixMs};
 use super::plot::AnySeries;
 
 pub mod bar_analysis;
+pub mod cvd;
 pub mod open_interest;
 pub mod scripted;
 pub mod volume;
@@ -139,6 +140,10 @@ pub fn make_empty(which: KlineIndicator) -> Box<dyn KlineIndicatorImpl> {
         Runtime::Volume => Box::new(volume::VolumeIndicator::new()),
         Runtime::BarAnalysis => Box::new(bar_analysis::BarAnalysisIndicator::new()),
         Runtime::OpenInterest => Box::new(open_interest::OpenInterestIndicator::new()),
+        // CVD wraps the upstream script and adds native candles/session reset.
+        Runtime::Scripted(data::chart::kline::scripted::ScriptKind::Cvd) => {
+            Box::new(cvd::CvdIndicator::new())
+        }
         Runtime::Scripted(kind) => Box::new(scripted::ScriptedIndicator::new(kind)),
         Runtime::Overlay => Box::new(OverlayIndicator),
     }
