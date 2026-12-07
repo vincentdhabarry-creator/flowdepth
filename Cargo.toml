@@ -40,7 +40,7 @@ exchange = { version = "0.8.10", path = "exchange", package = "flowsurface-excha
 arrow-ipc = { version = "59.1", default-features = false }
 arrow-array = { version = "59.1", default-features = false }
 arrow-schema = { version = "59.1", default-features = false }
-reqwest = { version = "0.12.28", default-features = false, features = ["cookies", "json", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["cookies", "json", "rustls-tls", "rustls-tls-native-roots"] }
 
 [dependencies]
 iced = { git = "https://github.com/iced-rs/iced.git", rev = "2b275718d19a5cf306537e1d2417a1f5e9d94ef4", default-features = false, features = [

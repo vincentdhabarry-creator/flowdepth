@@ -42,9 +42,17 @@ pub(super) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DRAIN_PER_TICK: usize = 256;
 
 pub(super) static TLS_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
-    let root_store = tokio_rustls::rustls::RootCertStore::from_iter(
+    let mut root_store = tokio_rustls::rustls::RootCertStore::from_iter(
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
     );
+    // Also trust the OS store, so connections work behind TLS-inspecting
+    // antivirus or corporate proxies that install their own root CA.
+    let native = rustls_native_certs::load_native_certs();
+    for error in &native.errors {
+        log::warn!("TLS native root certificates: {error}");
+    }
+    let (added, ignored) = root_store.add_parsable_certificates(native.certs);
+    log::info!("TLS native root certificates added={added} ignored={ignored}");
 
     let config = ClientConfig::builder()
         .with_root_certificates(root_store)
