@@ -2,8 +2,8 @@ use super::config_message;
 use crate::screen::dashboard::pane::Message;
 use crate::widget::{labeled_slider, pick_list};
 use data::chart::kline::{
-    BubbleColorMode, BubbleLabelMode, BubbleThresholdMode, Config as KlineConfig,
-    VolumeBubblePreset, VolumeBubbleSession,
+    BubbleColorMode, BubbleLabelContent, BubbleLabelMode, BubbleThresholdMode,
+    Config as KlineConfig, VolumeBubblePreset, VolumeBubbleSession,
 };
 use data::util::format_with_commas;
 use iced::{
@@ -316,6 +316,62 @@ pub(super) fn view<'a>(
             )
         },
     );
+    let label_percentile = labeled_slider(
+        "Label above",
+        50.0..=100.0,
+        bubbles.label_percentile,
+        move |label_percentile| {
+            config_message(
+                pane,
+                KlineConfig {
+                    volume_bubbles: data::chart::kline::VolumeBubbleConfig {
+                        label_percentile,
+                        ..bubbles
+                    }
+                    .customized(),
+                    ..cfg
+                },
+            )
+        },
+        |v| format!("p{v:.0}"),
+        Some(1.0),
+    );
+    let max_labels = labeled_slider(
+        "Max labels",
+        0.0..=100.0,
+        bubbles.max_labels_in_view as f32,
+        move |v| {
+            config_message(
+                pane,
+                KlineConfig {
+                    volume_bubbles: data::chart::kline::VolumeBubbleConfig {
+                        max_labels_in_view: v as usize,
+                        ..bubbles
+                    }
+                    .customized(),
+                    ..cfg
+                },
+            )
+        },
+        |v| format!("{v:.0}"),
+        Some(1.0),
+    );
+    let label_content = pick_list(
+        BubbleLabelContent::ALL,
+        Some(bubbles.label_content),
+        move |label_content| {
+            config_message(
+                pane,
+                KlineConfig {
+                    volume_bubbles: data::chart::kline::VolumeBubbleConfig {
+                        label_content,
+                        ..bubbles
+                    },
+                    ..cfg
+                },
+            )
+        },
+    );
     let reuse = checkbox(bubbles.use_raw_trades_when_available)
         .label("Reuse shared raw trades")
         .on_toggle(move |use_raw_trades_when_available| {
@@ -337,6 +393,9 @@ pub(super) fn view<'a>(
                 session,
                 mode,
                 labels,
+                label_content,
+                label_percentile,
+                max_labels,
                 threshold_mode,
                 display_percentile,
                 min_qty,
@@ -362,10 +421,19 @@ pub(super) fn view<'a>(
             session,
             text("Colour by"),
             mode,
-            text("Threshold"),
-            threshold_mode
+            text("Labels"),
+            labels,
+            text("Label shows"),
+            label_content
         ]
         .spacing(8);
+        if bubbles.label_mode == BubbleLabelMode::ExtremeOnly {
+            basic = basic.push(label_percentile);
+        }
+        if bubbles.label_mode != BubbleLabelMode::None {
+            basic = basic.push(max_labels);
+        }
+        basic = basic.push(text("Threshold")).push(threshold_mode);
         if bubbles.threshold_mode != BubbleThresholdMode::Fixed {
             basic = basic.push(display_percentile);
         }

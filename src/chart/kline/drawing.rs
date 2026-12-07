@@ -201,6 +201,10 @@ impl KlineChart {
         let Basis::Time(timeframe) = self.chart.basis else {
             return Vec::new();
         };
+        let latest_candle = match &self.data_source {
+            data::chart::PlotData::TimeBased(timeseries) => Some(timeseries.timerange().1),
+            data::chart::PlotData::TickBased(_) => None,
+        };
         if self.drawings.visible {
             self.drawings
                 .drawings
@@ -212,15 +216,18 @@ impl KlineChart {
                     else {
                         return None;
                     };
+                    let config =
+                        sanitize_volume_profile_config(drawing.style.fixed_range_volume_profile);
                     let (from, last) = if first <= second {
                         (first, second)
                     } else {
                         (second, first)
                     };
+                    let last = anchored_range_last(last, latest_candle, config.extend_to_latest);
                     Some((
                         from,
                         last.saturating_add(timeframe.to_milliseconds()),
-                        sanitize_volume_profile_config(drawing.style.fixed_range_volume_profile),
+                        config,
                     ))
                 })
                 .collect()
@@ -2452,6 +2459,15 @@ fn settings(chart: &KlineChart) -> Element<'_, Message> {
         .into()
 }
 
+/// The last candle an anchored profile covers: the latest loaded candle when
+/// extending, never earlier than the drawn end.
+fn anchored_range_last(drawn_last: UnixMs, latest_candle: Option<UnixMs>, extend: bool) -> UnixMs {
+    match latest_candle {
+        Some(latest) if extend => drawn_last.max(latest),
+        _ => drawn_last,
+    }
+}
+
 fn fixed_range_volume_profile_settings(drawing: &Drawing) -> Element<'_, Message> {
     let config = sanitize_volume_profile_config(drawing.style.fixed_range_volume_profile);
     let update = |config| Message::Drawing(DrawingMessage::SetFixedRangeVolumeProfile(config));
@@ -2528,6 +2544,14 @@ fn fixed_range_volume_profile_settings(drawing: &Drawing) -> Element<'_, Message
             value
         },
     );
+    let anchored = toggle(
+        "Anchored: extend to current candle",
+        config.extend_to_latest,
+        |mut value, enabled| {
+            value.extend_to_latest = enabled;
+            value
+        },
+    );
 
     container(
         column![
@@ -2549,6 +2573,7 @@ fn fixed_range_volume_profile_settings(drawing: &Drawing) -> Element<'_, Message
             row![poc, va].spacing(8),
             vwap,
             high_low,
+            anchored,
             button(text("Delete drawing"))
                 .on_press(Message::Drawing(DrawingMessage::DeleteSelected)),
         ]
@@ -2562,8 +2587,23 @@ fn fixed_range_volume_profile_settings(drawing: &Drawing) -> Element<'_, Message
 
 #[cfg(test)]
 mod tests {
-    use super::{drawing_canvas_center, parse_horizontal_line_price};
+    use super::{anchored_range_last, drawing_canvas_center, parse_horizontal_line_price};
+    use exchange::UnixMs;
     use iced::{Point, Rectangle, Size};
+
+    #[test]
+    fn anchored_profiles_extend_to_the_latest_candle() {
+        let drawn = UnixMs::new(1_000);
+        let latest = Some(UnixMs::new(5_000));
+        assert_eq!(anchored_range_last(drawn, latest, true), UnixMs::new(5_000));
+        assert_eq!(anchored_range_last(drawn, latest, false), drawn);
+        // Never shrinks a range drawn past the loaded data.
+        assert_eq!(
+            anchored_range_last(UnixMs::new(9_000), latest, true),
+            UnixMs::new(9_000)
+        );
+        assert_eq!(anchored_range_last(drawn, None, true), drawn);
+    }
 
     #[test]
     fn drawing_center_uses_canvas_local_coordinates() {

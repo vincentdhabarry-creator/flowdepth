@@ -10,12 +10,13 @@ use data::aggr::time::TimeSeries;
 use data::chart::indicator::{Indicator, KlineIndicator};
 use data::chart::kline::drawing::FixedRangeVolumeProfileConfig;
 use data::chart::kline::{
-    BubbleColorMode, BubbleLabelMode, BubblePriceResponse, BubbleVolumeSummary, ClusterKind,
-    ClusterScaling, Config, FootprintStudy, FootprintSummary, KlineDataPoint, KlineTrades, NPoc,
-    PointOfControl, SessionProfileMode, SessionProfilePlacement, SessionVolumeProfileConfig,
-    StabilizedBubbleThreshold, VolumeBubbleCluster, VolumeBubbleConfig, VolumeBubbleSession,
-    VwapConfig, adaptive_bubble_threshold_baselines, apply_volume_bubble_budget, bubble_age_factor,
-    classify_bubble_price_response, cluster_volume_bubble_trades, percentile,
+    BubbleColorMode, BubbleLabelContent, BubbleLabelMode, BubblePriceResponse, BubbleVolumeSummary,
+    ClusterKind, ClusterScaling, Config, FootprintStudy, FootprintSummary, KlineDataPoint,
+    KlineTrades, NPoc, PointOfControl, SessionProfileMode, SessionProfilePlacement,
+    SessionVolumeProfileConfig, StabilizedBubbleThreshold, VolumeBubbleCluster, VolumeBubbleConfig,
+    VolumeBubbleSession, VwapConfig, adaptive_bubble_threshold_baselines,
+    apply_volume_bubble_budget, bubble_age_factor, classify_bubble_price_response,
+    cluster_volume_bubble_trades, percentile,
 };
 use data::chart::{Autoscale, KlineChartKind, ViewConfig};
 
@@ -35,6 +36,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{cell::RefCell, sync::Arc, time::Instant};
 
 mod drawing;
+mod session_hours;
 mod tpo;
 
 /// Maximum number of raw trades to retain in memory.
@@ -962,12 +964,9 @@ impl KlineChart {
 
         let mut requested_from = window.visible_earliest;
         if svp_enabled {
-            requested_from = requested_from.min(UnixMs::new(align_session_start(
+            requested_from = requested_from.min(UnixMs::new(session_profile_range_start(
+                &self.visual_config.session_volume_profile,
                 window.visible_earliest.as_u64(),
-                self.visual_config
-                    .session_volume_profile
-                    .interval
-                    .milliseconds(),
             )));
         }
         if let Some(vwap_from) = vwap_from {
@@ -1828,7 +1827,9 @@ impl KlineChart {
                 .max(new_bubbles.max_bubbles_per_bar);
         let should_wake_trade_overlay = matches!(self.kind, KlineChartKind::Candles)
             && ((self.indicator_enabled(KlineIndicator::SessionVolumeProfile)
-                && old_svp.interval != new_svp.interval)
+                && (old_svp.interval != new_svp.interval
+                    || old_svp.custom_hours != new_svp.custom_hours
+                    || old_svp.extend_levels != new_svp.extend_levels))
                 || (self.indicator_enabled(KlineIndicator::Vwap)
                     && old_vwap.anchor != new_vwap.anchor));
 
@@ -2542,6 +2543,21 @@ impl KlineChart {
         }
         self.invalidate(None);
         self.last_tick = Instant::now() - std::time::Duration::from_secs(1);
+    }
+}
+
+fn bubble_label_text(content: BubbleLabelContent, cluster: &VolumeBubbleCluster) -> String {
+    match content {
+        BubbleLabelContent::Volume => abbr_large_numbers(cluster.total_qty.to_f64()),
+        BubbleLabelContent::TradeCount => format_trade_count(cluster.trade_count),
+    }
+}
+
+fn format_trade_count(count: usize) -> String {
+    if count < 1_000 {
+        count.to_string()
+    } else {
+        abbr_large_numbers(count as f64)
     }
 }
 
@@ -4652,6 +4668,39 @@ fn historical_trade_target_to(kline_latest: UnixMs, timeframe_ms: u64, now: Unix
     }
 }
 
+/// First timestamp needed so the session containing `earliest` is complete,
+/// plus the session before it when its levels are projected into view.
+fn session_profile_range_start(config: &SessionVolumeProfileConfig, earliest: u64) -> u64 {
+    let open_at_or_before = |timestamp: u64| {
+        if config.custom_hours.enabled {
+            session_hours::latest_open_at_or_before(config.custom_hours, timestamp)
+        } else {
+            align_session_start(timestamp, config.interval.milliseconds())
+        }
+    };
+    let start = open_at_or_before(earliest);
+    if config.extend_levels && start > 0 {
+        open_at_or_before(start - 1)
+    } else {
+        start
+    }
+}
+
+/// The `[start, end)` session a candle opening at `timestamp` belongs to.
+/// Custom session hours exclude candles that open outside the session.
+fn session_profile_window(
+    config: &SessionVolumeProfileConfig,
+    timestamp: u64,
+) -> Option<(u64, u64)> {
+    if config.custom_hours.enabled {
+        session_hours::window_containing(config.custom_hours, timestamp)
+    } else {
+        let session_ms = config.interval.milliseconds();
+        let start = align_session_start(timestamp, session_ms);
+        Some((start, start.saturating_add(session_ms)))
+    }
+}
+
 fn build_session_profiles(
     data_source: &PlotData<KlineDataPoint>,
     earliest: u64,
@@ -4662,13 +4711,12 @@ fn build_session_profiles(
     let PlotData::TimeBased(timeseries) = data_source else {
         return Vec::new();
     };
-    let session_ms = config.interval.milliseconds();
     let row_units = tick_size
         .units
         .saturating_mul(i64::from(config.row_size_ticks.max(1)))
         .max(1);
-    let from = align_session_start(earliest, session_ms);
-    let mut grouped: FxHashMap<u64, (FxHashMap<i64, ProfileBin>, Price, Price)> =
+    let from = session_profile_range_start(config, earliest);
+    let mut grouped: FxHashMap<(u64, u64), (FxHashMap<i64, ProfileBin>, Price, Price)> =
         FxHashMap::default();
 
     for (_, dp) in timeseries
@@ -4678,9 +4726,11 @@ fn build_session_profiles(
         if dp.footprint.trades.is_empty() {
             continue;
         }
-        let session_start = align_session_start(dp.kline.time.as_u64(), session_ms);
+        let Some(session) = session_profile_window(config, dp.kline.time.as_u64()) else {
+            continue;
+        };
         let entry = grouped
-            .entry(session_start)
+            .entry(session)
             .or_insert_with(|| (FxHashMap::default(), dp.kline.high, dp.kline.low));
         entry.1 = entry.1.max(dp.kline.high);
         entry.2 = entry.2.min(dp.kline.low);
@@ -4694,7 +4744,7 @@ fn build_session_profiles(
 
     let mut result = grouped
         .into_iter()
-        .filter_map(|(start, (bins, high, low))| {
+        .filter_map(|((start, end), (bins, high, low))| {
             let mut rows: Vec<_> = bins
                 .into_iter()
                 .map(|(units, bin)| (Price::from_units(units.saturating_add(row_units / 2)), bin))
@@ -4740,7 +4790,7 @@ fn build_session_profiles(
                 .sum();
             Some(SessionProfile {
                 start,
-                end: start.saturating_add(session_ms),
+                end,
                 poc: rows[poc_index].0,
                 vah: rows[high_index].0,
                 val: rows[low_index].0,
@@ -4766,6 +4816,7 @@ struct VolumeProfileVisualSettings {
     show_value_area: bool,
     show_vwap: bool,
     show_high_low: bool,
+    show_bars: bool,
 }
 
 impl From<&SessionVolumeProfileConfig> for VolumeProfileVisualSettings {
@@ -4780,6 +4831,7 @@ impl From<&SessionVolumeProfileConfig> for VolumeProfileVisualSettings {
             show_value_area: config.show_value_area,
             show_vwap: config.show_vwap,
             show_high_low: config.show_session_high_low,
+            show_bars: config.show_bars,
         }
     }
 }
@@ -4796,6 +4848,7 @@ impl From<&FixedRangeVolumeProfileConfig> for VolumeProfileVisualSettings {
             show_value_area: config.show_value_area,
             show_vwap: config.show_vwap,
             show_high_low: config.show_range_high_low,
+            show_bars: true,
         }
     }
 }
@@ -4935,6 +4988,19 @@ fn draw_session_volume_profiles(
 ) {
     let profiles = build_session_profiles(data_source, earliest, latest, tick_size, config);
     let style = VolumeProfileVisualSettings::from(config);
+    if config.extend_levels {
+        for (projection, from, to) in projected_session_levels(&profiles, latest) {
+            draw_projected_levels(
+                frame,
+                &projection,
+                interval_to_x(from),
+                interval_to_x(to),
+                &price_to_y,
+                style,
+                palette,
+            );
+        }
+    }
     for profile in profiles {
         draw_volume_profile(
             frame,
@@ -4945,6 +5011,68 @@ fn draw_session_volume_profiles(
             style,
             palette,
         );
+    }
+}
+
+/// Where each session's levels are projected: from its close until the next
+/// session closes, or until `latest` when no later session has data yet.
+fn projected_session_levels(
+    profiles: &[SessionProfile],
+    latest: u64,
+) -> Vec<(&SessionProfile, u64, u64)> {
+    profiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, profile)| {
+            let until = profiles.get(index + 1).map_or(latest, |next| next.end);
+            (until > profile.end).then_some((profile, profile.end, until))
+        })
+        .collect()
+}
+
+fn draw_projected_levels(
+    frame: &mut canvas::Frame,
+    profile: &SessionProfile,
+    left: f32,
+    right: f32,
+    price_to_y: &impl Fn(Price) -> f32,
+    style: VolumeProfileVisualSettings,
+    palette: &Palette,
+) {
+    let draw = |frame: &mut canvas::Frame, label: &str, price: Price, color: Color| {
+        let y = price_to_y(price);
+        frame.stroke(
+            &Path::line(Point::new(left, y), Point::new(right, y)),
+            Stroke {
+                line_dash: canvas::LineDash {
+                    segments: &[5.0, 4.0],
+                    offset: 0,
+                },
+                ..Stroke::default().with_color(color).with_width(1.0)
+            },
+        );
+        draw_cluster_text(
+            frame,
+            label,
+            Point::new(right - 2.0, y - 1.0),
+            7.0,
+            color,
+            Alignment::End,
+            Alignment::End,
+        );
+    };
+    if style.show_poc {
+        draw(
+            frame,
+            "pPOC",
+            profile.poc,
+            palette.warning.strong.color.scale_alpha(0.75),
+        );
+    }
+    if style.show_value_area {
+        let color = palette.primary.strong.color.scale_alpha(0.65);
+        draw(frame, "pVAH", profile.vah, color);
+        draw(frame, "pVAL", profile.val, color);
     }
 }
 
@@ -4976,6 +5104,161 @@ fn draw_fixed_range_volume_profile(
     }
 }
 
+/// Fill color of positive-delta bars in the split delta|volume profile.
+const SPLIT_PROFILE_POSITIVE_DELTA: Color = Color::from_rgb8(0x1F, 0xBF, 0x8F);
+/// Fill color of negative-delta bars in the split delta|volume profile.
+const SPLIT_PROFILE_NEGATIVE_DELTA: Color = Color::from_rgb8(0xF0, 0x50, 0x6E);
+
+/// Delta bars are thin relative to volume bars, so they are drawn more
+/// opaque than the neutral volume bars to stay readable.
+const SPLIT_PROFILE_DELTA_ALPHA_BOOST: f32 = 1.6;
+/// Row opacity inside the value area.
+const PROFILE_VALUE_AREA_ALPHA: f32 = 0.38;
+/// Row opacity outside the value area.
+const PROFILE_OUTSIDE_VALUE_AREA_ALPHA: f32 = 0.18;
+
+/// Horizontal geometry shared by every row of one drawn volume profile.
+#[derive(Debug, Clone, Copy)]
+struct ProfileRowLayout {
+    session_left: f32,
+    session_right: f32,
+    max_width: f32,
+    row_height: f32,
+    placement: SessionProfilePlacement,
+}
+
+fn profile_row_alpha(profile: &SessionProfile, price: Price) -> f32 {
+    if price >= profile.val && price <= profile.vah {
+        PROFILE_VALUE_AREA_ALPHA
+    } else {
+        PROFILE_OUTSIDE_VALUE_AREA_ALPHA
+    }
+}
+
+/// Draws one bar per row anchored at the placement edge. `value_and_color`
+/// returns the non-negative bar value and its base color; values are scaled
+/// by `max_value`.
+fn draw_single_series_rows(
+    frame: &mut canvas::Frame,
+    profile: &SessionProfile,
+    price_to_y: &impl Fn(Price) -> f32,
+    layout: ProfileRowLayout,
+    max_value: f64,
+    value_and_color: impl Fn(ProfileBin) -> (f64, Color),
+) {
+    for (price, bin) in &profile.rows {
+        let (value, base) = value_and_color(*bin);
+        let width = layout.max_width * (value / max_value) as f32;
+        let x = match layout.placement {
+            SessionProfilePlacement::Left => layout.session_left,
+            SessionProfilePlacement::Right => layout.session_right - width,
+        };
+        frame.fill_rectangle(
+            Point::new(x, price_to_y(*price) - layout.row_height / 2.0),
+            Size::new(width.max(0.1), layout.row_height.max(0.1)),
+            base.scale_alpha(profile_row_alpha(profile, *price)),
+        );
+    }
+}
+
+/// Bar lengths of one split delta|volume profile row, measured outward from
+/// the profile axis. Both lengths are finite and within `0..=half_width`;
+/// the delta sign only selects the bar color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SplitProfileRowWidths {
+    delta: f32,
+    volume: f32,
+}
+
+fn split_profile_row_widths(
+    bin: ProfileBin,
+    max_abs_delta: f64,
+    max_volume: f64,
+    half_width: f32,
+) -> SplitProfileRowWidths {
+    // Degenerate inputs (no positive finite maximum, non-finite values or
+    // width) collapse to an empty bar instead of producing NaN geometry.
+    let scale = |value: f64, max: f64| {
+        if max > 0.0
+            && max.is_finite()
+            && value.is_finite()
+            && half_width.is_finite()
+            && half_width > 0.0
+        {
+            half_width * (value / max).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    };
+    SplitProfileRowWidths {
+        delta: scale(bin.delta().abs(), max_abs_delta),
+        volume: scale(bin.volume(), max_volume),
+    }
+}
+
+/// Draws delta bars to the left of `axis_x` and volume bars to its right.
+/// Delta is scaled by the largest absolute row delta and volume by the
+/// largest row volume, so each side uses the full `half_width`.
+fn draw_split_delta_volume_rows(
+    frame: &mut canvas::Frame,
+    profile: &SessionProfile,
+    price_to_y: &impl Fn(Price) -> f32,
+    layout: ProfileRowLayout,
+    palette: &Palette,
+) {
+    let half_width = layout.max_width / 2.0;
+    let axis_x = match layout.placement {
+        SessionProfilePlacement::Left => layout.session_left + half_width,
+        SessionProfilePlacement::Right => layout.session_right - half_width,
+    };
+    let row_height = layout.row_height;
+    let max_abs_delta = profile
+        .rows
+        .iter()
+        .map(|(_, bin)| bin.delta().abs())
+        .fold(0.0f64, f64::max);
+    let max_volume = profile
+        .rows
+        .iter()
+        .map(|(_, bin)| bin.volume())
+        .fold(0.0f64, f64::max);
+    let volume_color = palette.background.strong.text;
+    for (price, bin) in &profile.rows {
+        let widths = split_profile_row_widths(*bin, max_abs_delta, max_volume, half_width);
+        let alpha = profile_row_alpha(profile, *price);
+        let top = price_to_y(*price) - row_height / 2.0;
+        let height = row_height.max(0.1);
+        if widths.delta > 0.0 {
+            let delta_color = if bin.delta() >= 0.0 {
+                SPLIT_PROFILE_POSITIVE_DELTA
+            } else {
+                SPLIT_PROFILE_NEGATIVE_DELTA
+            };
+            frame.fill_rectangle(
+                Point::new(axis_x - widths.delta, top),
+                Size::new(widths.delta, height),
+                delta_color.scale_alpha(alpha * SPLIT_PROFILE_DELTA_ALPHA_BOOST),
+            );
+        }
+        if widths.volume > 0.0 {
+            frame.fill_rectangle(
+                Point::new(axis_x, top),
+                Size::new(widths.volume, height),
+                volume_color.scale_alpha(alpha),
+            );
+        }
+    }
+    frame.stroke(
+        &Path::line(
+            Point::new(axis_x, price_to_y(profile.high)),
+            Point::new(axis_x, price_to_y(profile.low)),
+        ),
+        Stroke::default()
+            .with_color(palette.background.strong.text.scale_alpha(0.35))
+            .with_width(0.8),
+    );
+}
+
 fn draw_volume_profile(
     frame: &mut canvas::Frame,
     profile: SessionProfile,
@@ -4994,34 +5277,40 @@ fn draw_volume_profile(
         .rows
         .iter()
         .map(|(_, bin)| match style.mode {
-            SessionProfileMode::Volume => bin.volume(),
+            SessionProfileMode::Volume | SessionProfileMode::DeltaVolume => bin.volume(),
             SessionProfileMode::Delta => bin.delta().abs(),
         })
         .fold(0.0f64, f64::max);
     if max_value <= 0.0 {
         return;
     }
-    for (price, bin) in &profile.rows {
-        let value = match style.mode {
-            SessionProfileMode::Volume => bin.volume(),
-            SessionProfileMode::Delta => bin.delta().abs(),
-        };
-        let width = max_width * (value / max_value) as f32;
-        let x = match style.placement {
-            SessionProfilePlacement::Left => session_left,
-            SessionProfilePlacement::Right => session_right - width,
-        };
-        let in_value_area = *price >= profile.val && *price <= profile.vah;
-        let base = match style.mode {
-            SessionProfileMode::Volume => palette.primary.strong.color,
-            SessionProfileMode::Delta if bin.delta() >= 0.0 => palette.success.strong.color,
-            SessionProfileMode::Delta => palette.danger.strong.color,
-        };
-        frame.fill_rectangle(
-            Point::new(x, price_to_y(*price) - row_height / 2.0),
-            Size::new(width.max(0.1), row_height.max(0.1)),
-            base.scale_alpha(if in_value_area { 0.38 } else { 0.18 }),
-        );
+    let layout = ProfileRowLayout {
+        session_left,
+        session_right,
+        max_width,
+        row_height,
+        placement: style.placement,
+    };
+    match style.mode {
+        _ if !style.show_bars => {}
+        SessionProfileMode::Volume => {
+            draw_single_series_rows(frame, &profile, price_to_y, layout, max_value, |bin| {
+                (bin.volume(), palette.primary.strong.color)
+            });
+        }
+        SessionProfileMode::Delta => {
+            draw_single_series_rows(frame, &profile, price_to_y, layout, max_value, |bin| {
+                let color = if bin.delta() >= 0.0 {
+                    palette.success.strong.color
+                } else {
+                    palette.danger.strong.color
+                };
+                (bin.delta().abs(), color)
+            });
+        }
+        SessionProfileMode::DeltaVolume => {
+            draw_split_delta_volume_rows(frame, &profile, price_to_y, layout, palette);
+        }
     }
     let draw_level = |frame: &mut canvas::Frame, price: Price, color: Color, width: f32| {
         frame.stroke(
@@ -5349,7 +5638,7 @@ fn build_rendered_volume_bubbles(
                     None
                 }
                 BubbleLabelMode::ExtremeOnly | BubbleLabelMode::All if radius_px >= 9.0 => {
-                    Some(abbr_large_numbers(cluster.total_qty.to_f64()))
+                    Some(bubble_label_text(config.label_content, &cluster))
                 }
                 BubbleLabelMode::ExtremeOnly | BubbleLabelMode::All => None,
             };
@@ -7185,6 +7474,313 @@ fn price_padding_from_pixels(cell_height: f32, tick_size: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_profile(start: u64, end: u64) -> SessionProfile {
+        let price = Price::from_f64(100.0);
+        SessionProfile {
+            start,
+            end,
+            poc: price,
+            vah: price,
+            val: price,
+            vwap: price,
+            high: price,
+            low: price,
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn session_levels_project_until_the_next_session_closes() {
+        let profiles = [
+            session_profile(0, 10),
+            session_profile(20, 30),
+            session_profile(40, 50),
+        ];
+        let spans: Vec<_> = projected_session_levels(&profiles, 45)
+            .into_iter()
+            .map(|(profile, from, to)| (profile.start, from, to))
+            .collect();
+        // The current session (still open at 45) has no projection yet.
+        assert_eq!(spans, vec![(0, 10, 30), (20, 30, 50)]);
+    }
+
+    #[test]
+    fn last_closed_session_projects_to_the_view_edge() {
+        let profiles = [session_profile(0, 10)];
+        let spans: Vec<_> = projected_session_levels(&profiles, 25)
+            .into_iter()
+            .map(|(_, from, to)| (from, to))
+            .collect();
+        assert_eq!(spans, vec![(10, 25)]);
+    }
+
+    #[test]
+    fn extended_levels_load_the_previous_session_too() {
+        const DAY: u64 = 24 * 60 * 60_000;
+        let mut config = SessionVolumeProfileConfig {
+            interval: data::chart::kline::SessionProfileInterval::Daily,
+            ..SessionVolumeProfileConfig::default()
+        };
+        let earliest = 10 * DAY + 5 * 60 * 60_000;
+        assert_eq!(session_profile_range_start(&config, earliest), 10 * DAY);
+        config.extend_levels = true;
+        assert_eq!(session_profile_range_start(&config, earliest), 9 * DAY);
+    }
+
+    #[test]
+    fn trade_count_labels_are_whole_numbers() {
+        assert_eq!(format_trade_count(0), "0");
+        assert_eq!(format_trade_count(7), "7");
+        assert_eq!(format_trade_count(37), "37");
+        assert_eq!(format_trade_count(999), "999");
+        assert_eq!(format_trade_count(1_250), "1.25k");
+        assert_eq!(format_trade_count(12_500), "12.5k");
+    }
+
+    #[test]
+    fn split_profile_widths_scale_positive_delta_and_volume() {
+        let bin = ProfileBin {
+            buy: 30.0,
+            sell: 10.0,
+        };
+        let widths = split_profile_row_widths(bin, 40.0, 80.0, 100.0);
+        assert_eq!(
+            widths,
+            SplitProfileRowWidths {
+                delta: 50.0,
+                volume: 50.0,
+            }
+        );
+    }
+
+    #[test]
+    fn split_profile_widths_use_absolute_value_of_negative_delta() {
+        let bin = ProfileBin {
+            buy: 5.0,
+            sell: 25.0,
+        };
+        let widths = split_profile_row_widths(bin, 20.0, 30.0, 60.0);
+        assert_eq!(
+            widths,
+            SplitProfileRowWidths {
+                delta: 60.0,
+                volume: 60.0,
+            }
+        );
+    }
+
+    fn bin(buy: f64, sell: f64) -> ProfileBin {
+        ProfileBin { buy, sell }
+    }
+
+    fn assert_within_half_width(widths: SplitProfileRowWidths, half_width: f32) {
+        for width in [widths.delta, widths.volume] {
+            assert!(width.is_finite(), "width must be finite: {widths:?}");
+            assert!(
+                (0.0..=half_width.max(0.0)).contains(&width),
+                "width out of range: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_profile_widths_draw_no_delta_bar_for_balanced_rows() {
+        // All-zero delta: max |delta| is 0, volume bars still scale normally.
+        let widths = split_profile_row_widths(bin(10.0, 10.0), 0.0, 40.0, 80.0);
+        assert_eq!(
+            widths,
+            SplitProfileRowWidths {
+                delta: 0.0,
+                volume: 40.0,
+            }
+        );
+    }
+
+    #[test]
+    fn split_profile_widths_fill_both_sides_for_single_row() {
+        // A single-row profile is its own maximum on both sides.
+        let row = bin(7.0, 3.0);
+        let widths = split_profile_row_widths(row, row.delta().abs(), row.volume(), 50.0);
+        assert_eq!(
+            widths,
+            SplitProfileRowWidths {
+                delta: 50.0,
+                volume: 50.0,
+            }
+        );
+    }
+
+    #[test]
+    fn split_profile_widths_stay_bounded_for_very_large_values() {
+        let row = bin(1.0e300, 2.5e299);
+        let widths = split_profile_row_widths(row, 1.0e300, 2.0e300, 120.0);
+        assert_within_half_width(widths, 120.0);
+        assert!((widths.delta - 90.0).abs() < 1e-3);
+        assert!((widths.volume - 75.0).abs() < 1e-3);
+
+        // Row values above the supplied maxima are clamped to the half width.
+        let clamped = split_profile_row_widths(bin(f64::MAX / 2.0, 0.0), 1.0, 1.0, 120.0);
+        assert_eq!(
+            clamped,
+            SplitProfileRowWidths {
+                delta: 120.0,
+                volume: 120.0,
+            }
+        );
+    }
+
+    #[test]
+    fn split_profile_widths_collapse_on_non_finite_or_degenerate_inputs() {
+        let cases = [
+            (bin(f64::MAX, f64::MAX), f64::INFINITY, f64::INFINITY, 60.0),
+            (bin(f64::NAN, 1.0), 1.0, 1.0, 60.0),
+            (bin(1.0, 0.0), f64::NAN, f64::NAN, 60.0),
+            (bin(1.0, 0.0), 1.0, 1.0, f32::INFINITY),
+            (bin(1.0, 0.0), 1.0, 1.0, f32::NAN),
+            (bin(1.0, 0.0), 1.0, 1.0, -10.0),
+            (bin(1.0, 0.0), -1.0, -1.0, 60.0),
+        ];
+        for (row, max_abs_delta, max_volume, half_width) in cases {
+            let widths = split_profile_row_widths(row, max_abs_delta, max_volume, half_width);
+            assert_within_half_width(
+                widths,
+                if half_width.is_finite() {
+                    half_width
+                } else {
+                    0.0
+                },
+            );
+        }
+        let empty_side = split_profile_row_widths(bin(1.0, 0.0), 1.0, 1.0, -10.0);
+        assert_eq!(
+            empty_side,
+            SplitProfileRowWidths {
+                delta: 0.0,
+                volume: 0.0,
+            }
+        );
+    }
+
+    fn profile_trade(id: u64, time: u64, price: f64, qty: f64, is_sell: bool) -> Trade {
+        Trade {
+            id: Some(id),
+            time: UnixMs::new(time),
+            is_sell,
+            price: Price::from_f64(price),
+            qty: Qty::from_f64(qty),
+        }
+    }
+
+    fn profile_series(trades: &[Trade]) -> PlotData<KlineDataPoint> {
+        let step = PriceStep {
+            units: Price::from_f64(0.1).units,
+        };
+        let kline = Kline {
+            time: UnixMs::new(0),
+            open: Price::from_f64(100.0),
+            high: Price::from_f64(101.0),
+            low: Price::from_f64(99.0),
+            close: Price::from_f64(100.5),
+            volume: exchange::Volume::TotalOnly(Qty::from_f64(0.0)),
+        };
+        let series = TimeSeries::<KlineDataPoint>::new(exchange::Timeframe::M1, step, &[kline])
+            .with_trades(trades);
+        PlotData::TimeBased(series)
+    }
+
+    fn profile_config(mode: SessionProfileMode) -> FixedRangeVolumeProfileConfig {
+        FixedRangeVolumeProfileConfig {
+            mode,
+            ..FixedRangeVolumeProfileConfig::default()
+        }
+    }
+
+    fn profile_tick() -> PriceStep {
+        PriceStep {
+            units: Price::from_f64(0.1).units,
+        }
+    }
+
+    #[test]
+    fn delta_volume_profile_is_absent_without_trades() {
+        let data = profile_series(&[]);
+        let profile = build_fixed_range_volume_profile(
+            &data,
+            UnixMs::new(0),
+            UnixMs::new(60_000),
+            profile_tick(),
+            &profile_config(SessionProfileMode::DeltaVolume),
+        );
+        assert!(profile.is_none(), "empty profile must not be drawn");
+    }
+
+    #[test]
+    fn delta_volume_single_row_profile_anchors_all_levels_on_that_row() {
+        let data = profile_series(&[
+            profile_trade(1, 1_000, 100.0, 3.0, false),
+            profile_trade(2, 2_000, 100.0, 1.0, true),
+        ]);
+        let profile = build_fixed_range_volume_profile(
+            &data,
+            UnixMs::new(0),
+            UnixMs::new(60_000),
+            profile_tick(),
+            &profile_config(SessionProfileMode::DeltaVolume),
+        )
+        .expect("single-row profile");
+        assert_eq!(profile.rows.len(), 1);
+        let (row_price, row) = profile.rows[0];
+        assert_eq!(profile.poc, row_price);
+        assert_eq!(profile.vah, row_price);
+        assert_eq!(profile.val, row_price);
+        assert!((row.delta() - 2.0).abs() < 1e-9);
+        assert!((row.volume() - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delta_volume_levels_stay_volume_based_when_delta_is_zero() {
+        // Every row is perfectly balanced (delta 0); POC must still follow volume.
+        let data = profile_series(&[
+            profile_trade(1, 1_000, 100.0, 5.0, false),
+            profile_trade(2, 1_500, 100.0, 5.0, true),
+            profile_trade(3, 2_000, 100.5, 1.0, false),
+            profile_trade(4, 2_500, 100.5, 1.0, true),
+        ]);
+        let profile = build_fixed_range_volume_profile(
+            &data,
+            UnixMs::new(0),
+            UnixMs::new(60_000),
+            profile_tick(),
+            &profile_config(SessionProfileMode::DeltaVolume),
+        )
+        .expect("balanced profile");
+        assert!(profile.rows.iter().all(|(_, row)| row.delta() == 0.0));
+        let busiest = profile
+            .rows
+            .iter()
+            .max_by(|a, b| a.1.volume().total_cmp(&b.1.volume()))
+            .map(|(price, _)| *price)
+            .expect("rows");
+        assert_eq!(profile.poc, busiest);
+        assert!((profile.vwap.to_f64() - (100.0 * 10.0 + 100.5 * 2.0) / 12.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn split_profile_widths_are_zero_without_positive_maxima() {
+        let bin = ProfileBin {
+            buy: 10.0,
+            sell: 10.0,
+        };
+        let widths = split_profile_row_widths(bin, 0.0, 0.0, 60.0);
+        assert_eq!(
+            widths,
+            SplitProfileRowWidths {
+                delta: 0.0,
+                volume: 0.0,
+            }
+        );
+    }
 
     fn test_trade(id: u64, time: u64, qty: f64) -> Trade {
         Trade {

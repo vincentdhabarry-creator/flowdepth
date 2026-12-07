@@ -83,6 +83,9 @@ pub mod drawing {
         pub show_value_area: bool,
         pub show_vwap: bool,
         pub show_range_high_low: bool,
+        /// Anchored mode: the range keeps extending to the latest candle, so
+        /// the profile updates live from its anchor.
+        pub extend_to_latest: bool,
     }
 
     impl Default for FixedRangeVolumeProfileConfig {
@@ -97,6 +100,7 @@ pub mod drawing {
                 show_value_area: true,
                 show_vwap: true,
                 show_range_high_low: true,
+                extend_to_latest: false,
             }
         }
     }
@@ -517,6 +521,28 @@ impl std::fmt::Display for BubbleLabelMode {
     }
 }
 
+/// What a bubble label shows: the clustered volume or the number of
+/// aggressive executions that formed the cluster.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BubbleLabelContent {
+    #[default]
+    Volume,
+    TradeCount,
+}
+
+impl BubbleLabelContent {
+    pub const ALL: [Self; 2] = [Self::Volume, Self::TradeCount];
+}
+
+impl std::fmt::Display for BubbleLabelContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Volume => "Volume",
+            Self::TradeCount => "Trade count",
+        })
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BubblePriceResponse {
     Pending,
@@ -916,6 +942,89 @@ pub struct SessionVolumeProfileConfig {
     pub show_value_area: bool,
     pub show_vwap: bool,
     pub show_session_high_low: bool,
+    /// When enabled, profiles cover one daily session window instead of
+    /// fixed UTC-aligned intervals.
+    pub custom_hours: SessionHours,
+    /// Draws the profile histogram. Off leaves only the levels, for using
+    /// prior-session levels on lower timeframes.
+    pub show_bars: bool,
+    /// Projects each session's POC/VAH/VAL across the following session.
+    pub extend_levels: bool,
+}
+
+/// A daily trading-session window in a market's local time.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SessionHours {
+    pub enabled: bool,
+    /// Session open, in minutes after local midnight.
+    pub start_minute: u16,
+    /// Session close, in minutes after local midnight. A close at or before
+    /// the open means the session runs past midnight.
+    pub end_minute: u16,
+    pub timezone: SessionTimezone,
+}
+
+impl SessionHours {
+    pub const MINUTES_PER_DAY: u16 = 24 * 60;
+
+    /// Session length in minutes; overnight sessions wrap past midnight.
+    pub fn duration_minutes(self) -> u16 {
+        let start = self.start_minute % Self::MINUTES_PER_DAY;
+        let end = self.end_minute % Self::MINUTES_PER_DAY;
+        if end > start {
+            end - start
+        } else {
+            Self::MINUTES_PER_DAY - start + end
+        }
+    }
+}
+
+impl Default for SessionHours {
+    /// US equity cash session: 09:30–16:00 New York.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minute: 9 * 60 + 30,
+            end_minute: 16 * 60,
+            timezone: SessionTimezone::NewYork,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum SessionTimezone {
+    Utc,
+    #[default]
+    NewYork,
+    Chicago,
+    London,
+    Paris,
+    Mauritius,
+}
+
+impl SessionTimezone {
+    pub const ALL: [Self; 6] = [
+        Self::NewYork,
+        Self::Chicago,
+        Self::London,
+        Self::Paris,
+        Self::Mauritius,
+        Self::Utc,
+    ];
+}
+
+impl std::fmt::Display for SessionTimezone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Utc => "UTC",
+            Self::NewYork => "New York",
+            Self::Chicago => "Chicago",
+            Self::London => "London",
+            Self::Paris => "Paris",
+            Self::Mauritius => "Mauritius",
+        })
+    }
 }
 
 impl Default for SessionVolumeProfileConfig {
@@ -932,6 +1041,9 @@ impl Default for SessionVolumeProfileConfig {
             show_value_area: true,
             show_vwap: true,
             show_session_high_low: true,
+            custom_hours: SessionHours::default(),
+            show_bars: true,
+            extend_levels: false,
         }
     }
 }
@@ -1003,10 +1115,13 @@ pub enum SessionProfileMode {
     #[default]
     Volume,
     Delta,
+    /// Split view: signed delta bars extend left of the profile axis and
+    /// volume bars extend right of it.
+    DeltaVolume,
 }
 
 impl SessionProfileMode {
-    pub const ALL: [Self; 2] = [Self::Volume, Self::Delta];
+    pub const ALL: [Self; 3] = [Self::Volume, Self::Delta, Self::DeltaVolume];
 }
 
 impl std::fmt::Display for SessionProfileMode {
@@ -1014,6 +1129,7 @@ impl std::fmt::Display for SessionProfileMode {
         f.write_str(match self {
             Self::Volume => "Volume",
             Self::Delta => "Delta",
+            Self::DeltaVolume => "Delta | Volume",
         })
     }
 }
@@ -1044,6 +1160,7 @@ pub struct VolumeBubbleConfig {
     pub hover_opacity: f32,
     pub age_fading: bool,
     pub label_mode: BubbleLabelMode,
+    pub label_content: BubbleLabelContent,
     pub color_mode: BubbleColorMode,
     pub session: VolumeBubbleSession,
     pub min_center_distance_px: f32,
@@ -1080,6 +1197,7 @@ impl Default for VolumeBubbleConfig {
             hover_opacity: 0.26,
             age_fading: true,
             label_mode: BubbleLabelMode::ExtremeOnly,
+            label_content: BubbleLabelContent::Volume,
             color_mode: BubbleColorMode::Delta,
             session: VolumeBubbleSession::Auto,
             min_center_distance_px: 12.0,
@@ -1151,6 +1269,7 @@ struct VolumeBubbleConfigWire {
     three_dimensional: Option<bool>,
     show_labels: Option<bool>,
     label_mode: Option<BubbleLabelMode>,
+    label_content: Option<BubbleLabelContent>,
     color_mode: Option<BubbleColorMode>,
     session: Option<VolumeBubbleSession>,
     fill_intensity: Option<f32>,
@@ -1214,6 +1333,7 @@ impl<'de> Deserialize<'de> for VolumeBubbleConfig {
             Some(false) => BubbleLabelMode::None,
             None => config.label_mode,
         });
+        config.label_content = wire.label_content.unwrap_or(config.label_content);
         config.color_mode = wire.color_mode.unwrap_or(config.color_mode);
         config.session = wire.session.unwrap_or(config.session);
         config.fill_intensity = wire.fill_intensity.unwrap_or(config.fill_intensity);
@@ -1805,6 +1925,111 @@ impl NPoc {
 }
 
 #[cfg(test)]
+mod session_profile_mode_tests {
+    use super::*;
+
+    #[test]
+    fn all_modes_include_delta_volume_split() {
+        assert!(SessionProfileMode::ALL.contains(&SessionProfileMode::DeltaVolume));
+        assert_eq!(
+            SessionProfileMode::DeltaVolume.to_string(),
+            "Delta | Volume"
+        );
+    }
+
+    #[test]
+    fn every_mode_round_trips_through_serde() {
+        for mode in SessionProfileMode::ALL {
+            let json = serde_json::to_string(&mode).expect("serialize mode");
+            let parsed: SessionProfileMode = serde_json::from_str(&json).expect("deserialize mode");
+            assert_eq!(parsed, mode);
+        }
+    }
+
+    #[test]
+    fn delta_volume_wire_name_is_stable() {
+        // Saved layouts persist this exact string; renaming the variant would
+        // silently break them.
+        assert_eq!(
+            serde_json::to_string(&SessionProfileMode::DeltaVolume).unwrap(),
+            "\"DeltaVolume\""
+        );
+    }
+
+    #[test]
+    fn legacy_session_profile_layouts_keep_their_mode() {
+        let legacy: Config = serde_json::from_str(
+            r#"{"session_volume_profile":{"enabled":true,"mode":"Delta","width_percent":40.0}}"#,
+        )
+        .expect("legacy kline config");
+        assert_eq!(
+            legacy.session_volume_profile.mode,
+            SessionProfileMode::Delta
+        );
+        assert!(legacy.session_volume_profile.enabled);
+        assert_eq!(legacy.session_volume_profile.width_percent, 40.0);
+
+        let without_mode: SessionVolumeProfileConfig =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("config without mode");
+        assert_eq!(without_mode.mode, SessionProfileMode::Volume);
+    }
+
+    #[test]
+    fn legacy_fixed_range_profile_drawings_keep_their_mode() {
+        let mut style = serde_json::to_value(drawing::DrawingStyle::default()).unwrap();
+        style["fixed_range_volume_profile"]["mode"] = serde_json::json!("Delta");
+        let decoded: drawing::DrawingStyle = serde_json::from_value(style).unwrap();
+        assert_eq!(
+            decoded.fixed_range_volume_profile.mode,
+            SessionProfileMode::Delta
+        );
+
+        let without_mode: drawing::FixedRangeVolumeProfileConfig =
+            serde_json::from_str(r#"{"width_percent":50.0}"#).expect("config without mode");
+        assert_eq!(without_mode.mode, SessionProfileMode::Volume);
+    }
+
+    #[test]
+    fn delta_volume_mode_round_trips_through_saved_configs() {
+        let config = Config {
+            session_volume_profile: SessionVolumeProfileConfig {
+                mode: SessionProfileMode::DeltaVolume,
+                ..SessionVolumeProfileConfig::default()
+            },
+            ..Config::default()
+        };
+        let decoded: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.session_volume_profile.mode,
+            SessionProfileMode::DeltaVolume
+        );
+
+        let style = drawing::DrawingStyle {
+            fixed_range_volume_profile: drawing::FixedRangeVolumeProfileConfig {
+                mode: SessionProfileMode::DeltaVolume,
+                ..drawing::FixedRangeVolumeProfileConfig::default()
+            },
+            ..drawing::DrawingStyle::default()
+        };
+        let decoded: drawing::DrawingStyle =
+            serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+        assert_eq!(
+            decoded.fixed_range_volume_profile.mode,
+            SessionProfileMode::DeltaVolume
+        );
+    }
+
+    #[test]
+    fn existing_serialized_modes_still_load() {
+        let volume: SessionProfileMode = serde_json::from_str("\"Volume\"").expect("volume");
+        let delta: SessionProfileMode = serde_json::from_str("\"Delta\"").expect("delta");
+        assert_eq!(volume, SessionProfileMode::Volume);
+        assert_eq!(delta, SessionProfileMode::Delta);
+    }
+}
+
+#[cfg(test)]
 mod volume_bubble_tests {
     use super::*;
 
@@ -2018,6 +2243,53 @@ mod volume_bubble_tests {
             VolumeBubbleConfig::default().preset,
             VolumeBubblePreset::Balanced
         );
+    }
+
+    #[test]
+    fn session_hours_are_off_for_old_layouts_and_round_trip() {
+        let legacy: SessionVolumeProfileConfig =
+            serde_json::from_str(r#"{"enabled":true,"interval":"Daily"}"#).unwrap();
+        assert!(!legacy.custom_hours.enabled);
+        assert!(legacy.show_bars);
+        assert!(!legacy.extend_levels);
+        assert_eq!(legacy.interval, SessionProfileInterval::Daily);
+
+        let config = SessionVolumeProfileConfig {
+            custom_hours: SessionHours {
+                enabled: true,
+                start_minute: 8 * 60,
+                end_minute: 17 * 60,
+                timezone: SessionTimezone::London,
+            },
+            ..SessionVolumeProfileConfig::default()
+        };
+        let restored: SessionVolumeProfileConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored, config);
+
+        let us_cash = SessionHours::default();
+        assert_eq!((us_cash.start_minute, us_cash.end_minute), (570, 960));
+        assert_eq!(us_cash.timezone, SessionTimezone::NewYork);
+    }
+
+    #[test]
+    fn label_content_defaults_to_volume_and_round_trips() {
+        let legacy: VolumeBubbleConfig =
+            serde_json::from_str(r#"{"preset":"Balanced","label_mode":"All"}"#).unwrap();
+        assert_eq!(legacy.label_content, BubbleLabelContent::Volume);
+        assert_eq!(
+            VolumeBubbleConfig::default().label_content,
+            BubbleLabelContent::Volume
+        );
+
+        let config = VolumeBubbleConfig {
+            label_content: BubbleLabelContent::TradeCount,
+            ..VolumeBubbleConfig::default()
+        };
+        let restored: VolumeBubbleConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.label_content, BubbleLabelContent::TradeCount);
+        assert_eq!(restored.preset, config.preset);
     }
 
     #[test]

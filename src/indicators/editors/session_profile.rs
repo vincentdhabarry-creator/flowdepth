@@ -2,17 +2,104 @@ use super::config_message;
 use crate::screen::dashboard::pane::Message;
 use crate::widget::{labeled_slider, pick_list};
 use data::chart::kline::{
-    Config as KlineConfig, SessionProfileInterval, SessionProfileMode, SessionProfilePlacement,
+    Config as KlineConfig, SessionHours, SessionProfileInterval, SessionProfileMode,
+    SessionProfilePlacement, SessionTimezone, SessionVolumeProfileConfig,
 };
 use iced::{
     Element,
-    widget::{checkbox, column, pane_grid, row},
+    widget::{checkbox, column, pane_grid, row, text},
 };
+
+/// Session times offered in the editor, every 15 minutes.
+const TIME_STEP_MINUTES: u16 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionTime(u16);
+
+impl std::fmt::Display for SessionTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:02}:{:02}", self.0 / 60, self.0 % 60)
+    }
+}
+
+fn session_times() -> Vec<SessionTime> {
+    (0..SessionHours::MINUTES_PER_DAY)
+        .step_by(usize::from(TIME_STEP_MINUTES))
+        .map(SessionTime)
+        .collect()
+}
+
+fn with_hours(
+    cfg: KlineConfig,
+    svp: SessionVolumeProfileConfig,
+    custom_hours: SessionHours,
+) -> KlineConfig {
+    KlineConfig {
+        session_volume_profile: SessionVolumeProfileConfig {
+            custom_hours,
+            ..svp
+        },
+        ..cfg
+    }
+}
 
 pub(super) fn view<'a>(pane: pane_grid::Pane, cfg: KlineConfig) -> Element<'a, Message> {
     let mut sections = column![];
 
     let svp = cfg.session_volume_profile;
+    let hours = svp.custom_hours;
+    let custom = checkbox(hours.enabled)
+        .label("Custom session hours")
+        .on_toggle(move |enabled| {
+            config_message(
+                pane,
+                with_hours(cfg, svp, SessionHours { enabled, ..hours }),
+            )
+        });
+    let start = pick_list(
+        session_times(),
+        Some(SessionTime(hours.start_minute)),
+        move |SessionTime(start_minute)| {
+            config_message(
+                pane,
+                with_hours(
+                    cfg,
+                    svp,
+                    SessionHours {
+                        start_minute,
+                        ..hours
+                    },
+                ),
+            )
+        },
+    );
+    let end = pick_list(
+        session_times(),
+        Some(SessionTime(hours.end_minute)),
+        move |SessionTime(end_minute)| {
+            config_message(
+                pane,
+                with_hours(
+                    cfg,
+                    svp,
+                    SessionHours {
+                        end_minute,
+                        ..hours
+                    },
+                ),
+            )
+        },
+    );
+    let timezone = pick_list(
+        SessionTimezone::ALL,
+        Some(hours.timezone),
+        move |timezone| {
+            config_message(
+                pane,
+                with_hours(cfg, svp, SessionHours { timezone, ..hours }),
+            )
+        },
+    );
     let interval = pick_list(
         SessionProfileInterval::ALL,
         Some(svp.interval),
@@ -170,9 +257,43 @@ pub(super) fn view<'a>(pane: pane_grid::Pane, cfg: KlineConfig) -> Element<'a, M
                 },
             )
         });
+    let bars = checkbox(svp.show_bars)
+        .label("Profile bars")
+        .on_toggle(move |show_bars| {
+            config_message(
+                pane,
+                KlineConfig {
+                    session_volume_profile: SessionVolumeProfileConfig { show_bars, ..svp },
+                    ..cfg
+                },
+            )
+        });
+    let extend = checkbox(svp.extend_levels)
+        .label("Extend levels to next session")
+        .on_toggle(move |extend_levels| {
+            config_message(
+                pane,
+                KlineConfig {
+                    session_volume_profile: SessionVolumeProfileConfig {
+                        extend_levels,
+                        ..svp
+                    },
+                    ..cfg
+                },
+            )
+        });
+    let session = if hours.enabled {
+        column![
+            custom,
+            row![text("From"), start, text("to"), end].spacing(6),
+            timezone
+        ]
+    } else {
+        column![custom, interval]
+    };
     sections = sections.push(
         column![
-            interval,
+            session.spacing(6),
             placement,
             mode,
             width,
@@ -180,7 +301,9 @@ pub(super) fn view<'a>(pane: pane_grid::Pane, cfg: KlineConfig) -> Element<'a, M
             rows,
             row![poc, va].spacing(8),
             vwap,
-            hi_lo
+            hi_lo,
+            bars,
+            extend
         ]
         .spacing(6),
     );
