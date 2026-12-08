@@ -594,8 +594,24 @@ pub fn view<'a, T: Chart>(
         .on_press(Message::AutoscaleToggled)
         .style(move |theme: &Theme, status| style::button::transparent(theme, status, is_active));
 
+        // Same as double-clicking the time axis: jump back to the latest bar.
+        let latest_button = button(
+            text("»")
+                .size(crate::style::text_size::TINY)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .on_press(Message::DoubleClick(AxisScaleClicked::X))
+        .style(|theme: &Theme, status| style::button::transparent(theme, status, false));
+
         row![
             iced::widget::space::horizontal(),
+            tooltip(
+                latest_button,
+                Some("Go to latest"),
+                iced::widget::tooltip::Position::Top
+            ),
             tooltip(
                 autoscale_button,
                 autoscale_btn_tooltip,

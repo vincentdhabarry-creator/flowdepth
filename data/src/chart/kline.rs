@@ -75,6 +75,9 @@ pub mod drawing {
     #[serde(default)]
     pub struct FixedRangeVolumeProfileConfig {
         pub placement: SessionProfilePlacement,
+        /// New drawings default to Delta | Volume; drawings saved before the
+        /// mode existed keep the volume-only look they were created with.
+        #[serde(default = "legacy_profile_mode")]
         pub mode: SessionProfileMode,
         pub value_area_percent: f32,
         pub width_percent: f32,
@@ -88,14 +91,20 @@ pub mod drawing {
         pub extend_to_latest: bool,
     }
 
+    fn legacy_profile_mode() -> SessionProfileMode {
+        SessionProfileMode::Volume
+    }
+
     impl Default for FixedRangeVolumeProfileConfig {
         fn default() -> Self {
             Self {
                 placement: SessionProfilePlacement::Left,
-                mode: SessionProfileMode::Volume,
+                // Anchored move profiles read best as delta (left) | volume (right).
+                mode: SessionProfileMode::DeltaVolume,
                 value_area_percent: 70.0,
                 width_percent: 35.0,
-                row_size_ticks: 1,
+                // One-tick rows are hairlines on liquid markets such as BTC.
+                row_size_ticks: 50,
                 show_poc: true,
                 show_value_area: true,
                 show_vwap: true,

@@ -5494,6 +5494,44 @@ fn volume_bubble_color(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Bubble clusters for one candle, from the best source available.
+///
+/// Complete trade coverage wins, then a server-side summary. Candles that only
+/// have live-stream trades (the forming candle, or any candle before its REST
+/// backfill lands) still cluster those trades, so bubbles appear while the move
+/// happens instead of after the candle closes and history is fetched.
+fn candle_bubble_clusters(
+    dp: &KlineDataPoint,
+    candle_time: UnixMs,
+    timeframe_ms: u64,
+    price_step: PriceStep,
+    config: &VolumeBubbleConfig,
+) -> Vec<VolumeBubbleCluster> {
+    use data::chart::kline::TradeCoverage;
+
+    let has_trades = config.use_raw_trades_when_available && !dp.trade_sequence.is_empty();
+    let has_summary =
+        dp.bubble_summary.algorithm_version == data::chart::kline::BUBBLE_SUMMARY_ALGORITHM_VERSION;
+    let cluster_trades = || {
+        cluster_volume_bubble_trades(
+            &dp.trade_sequence,
+            candle_time,
+            timeframe_ms,
+            price_step,
+            config,
+        )
+    };
+    if has_trades && dp.trade_coverage == TradeCoverage::Complete {
+        cluster_trades()
+    } else if has_summary {
+        dp.bubble_summary.candidates.to_vec()
+    } else if has_trades {
+        cluster_trades()
+    } else {
+        Vec::new()
+    }
+}
+
 fn build_rendered_volume_bubbles(
     data_source: &PlotData<KlineDataPoint>,
     earliest: u64,
@@ -5521,22 +5559,13 @@ fn build_rendered_volume_bubbles(
                 .datapoints
                 .range(UnixMs::new(earliest.min(baseline_from))..=UnixMs::new(latest))
             {
-                if config.use_raw_trades_when_available
-                    && dp.trade_coverage == data::chart::kline::TradeCoverage::Complete
-                    && !dp.trade_sequence.is_empty()
-                {
-                    clusters.extend(cluster_volume_bubble_trades(
-                        &dp.trade_sequence,
-                        candle_time,
-                        timeframe_ms,
-                        price_step,
-                        config,
-                    ));
-                } else if dp.bubble_summary.algorithm_version
-                    == data::chart::kline::BUBBLE_SUMMARY_ALGORITHM_VERSION
-                {
-                    clusters.extend(dp.bubble_summary.candidates.iter().copied());
-                }
+                clusters.extend(candle_bubble_clusters(
+                    dp,
+                    candle_time,
+                    timeframe_ms,
+                    price_step,
+                    config,
+                ));
             }
         }
         PlotData::TickBased(_) => return Vec::new(),
@@ -7979,6 +8008,49 @@ mod tests {
         assert_eq!(
             retained.last().map(|trade| trade.time),
             Some(UnixMs::new(100_000 + MAX_RAW_TRADES as u64 - 1))
+        );
+    }
+
+    #[test]
+    fn live_only_candles_still_produce_bubbles() {
+        let price_step = PriceStep {
+            units: Price::from_f64(0.1).units,
+        };
+        let big = test_trade(1, 60_100, 25.0);
+        let mut candle = KlineDataPoint {
+            kline: Kline {
+                time: UnixMs::new(60_000),
+                open: big.price,
+                high: big.price,
+                low: big.price,
+                close: big.price,
+                volume: exchange::Volume::empty_buy_sell(),
+            },
+            footprint: KlineTrades::new(),
+            bubble_summary: BubbleVolumeSummary::default(),
+            trade_coverage: data::chart::kline::TradeCoverage::Unknown,
+            trade_sequence: Vec::new(),
+            trade_ids: Default::default(),
+        };
+        candle.add_trade(&big, price_step);
+        assert_eq!(
+            candle.trade_coverage,
+            data::chart::kline::TradeCoverage::Partial
+        );
+
+        let config = VolumeBubbleConfig::default();
+        let clusters =
+            candle_bubble_clusters(&candle, UnixMs::new(60_000), 60_000, price_step, &config);
+        assert!(
+            !clusters.is_empty(),
+            "a candle fed only by the live stream must still cluster its trades"
+        );
+
+        let mut disabled = config;
+        disabled.use_raw_trades_when_available = false;
+        assert!(
+            candle_bubble_clusters(&candle, UnixMs::new(60_000), 60_000, price_step, &disabled)
+                .is_empty()
         );
     }
 
