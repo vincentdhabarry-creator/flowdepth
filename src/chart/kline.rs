@@ -4860,13 +4860,25 @@ fn build_fixed_range_volume_profile(
     tick_size: PriceStep,
     config: &FixedRangeVolumeProfileConfig,
 ) -> Option<SessionProfile> {
-    build_volume_profile(data_source, from, to, tick_size, config, |_| true)
+    build_volume_profile(data_source, from, to, tick_size, config, |_| {
+        ProfileCandleSource::Trades
+    })
 }
 
-/// Incremental variant used while a fixed-range volume profile is still
-/// loading: builds the profile from the buckets that already carry raw trade
-/// data (live or fetched), so the drawing fills up chunk by chunk instead of
-/// staying hidden until the whole range is covered.
+/// How one candle contributes to a fixed-range volume profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileCandleSource {
+    /// Exact per-price volume from the candle's trades.
+    Trades,
+    /// Trades not loaded yet: spread the candle's buy/sell volume evenly over
+    /// its high-low range.
+    Estimate,
+}
+
+/// Variant used while a fixed-range volume profile is still loading. Candles
+/// that already carry trades (live or fetched) contribute exact volume; the
+/// rest are estimated from their own volume, so the profile covers the whole
+/// selected range at once and sharpens as trade history arrives.
 fn build_partial_fixed_range_volume_profile(
     data_source: &PlotData<KlineDataPoint>,
     from: UnixMs,
@@ -4875,8 +4887,41 @@ fn build_partial_fixed_range_volume_profile(
     config: &FixedRangeVolumeProfileConfig,
 ) -> Option<SessionProfile> {
     build_volume_profile(data_source, from, to, tick_size, config, |dp| {
-        dp.trade_coverage != data::chart::kline::TradeCoverage::Unknown
+        if dp.trade_coverage == data::chart::kline::TradeCoverage::Unknown {
+            ProfileCandleSource::Estimate
+        } else {
+            ProfileCandleSource::Trades
+        }
     })
+}
+
+/// Spread a candle's buy/sell volume evenly across the profile rows its
+/// high-low range touches. Without a buy/sell split the volume counts as
+/// balanced (zero delta).
+fn add_estimated_candle_volume(
+    bins: &mut FxHashMap<i64, ProfileBin>,
+    kline: &Kline,
+    row_units: i64,
+) {
+    let (buy, sell) = match kline.volume.buy_sell() {
+        Some((buy, sell)) => (buy.to_f64(), sell.to_f64()),
+        None => {
+            let half = kline.volume.total().to_f64() / 2.0;
+            (half, half)
+        }
+    };
+    if buy + sell <= 0.0 {
+        return;
+    }
+    let low_row = kline.low.units.div_euclid(row_units);
+    let high_row = kline.high.units.max(kline.low.units).div_euclid(row_units);
+    let rows = (high_row - low_row + 1).max(1);
+    let share = 1.0 / rows as f64;
+    for row in low_row..=high_row {
+        let bin = bins.entry(row.saturating_mul(row_units)).or_default();
+        bin.buy += buy * share;
+        bin.sell += sell * share;
+    }
 }
 
 fn build_volume_profile(
@@ -4885,7 +4930,7 @@ fn build_volume_profile(
     to: UnixMs,
     tick_size: PriceStep,
     config: &FixedRangeVolumeProfileConfig,
-    include: impl Fn(&KlineDataPoint) -> bool,
+    source: impl Fn(&KlineDataPoint) -> ProfileCandleSource,
 ) -> Option<SessionProfile> {
     let PlotData::TimeBased(timeseries) = data_source else {
         return None;
@@ -4903,16 +4948,20 @@ fn build_volume_profile(
     let mut low: Option<Price> = None;
 
     for (_, dp) in timeseries.datapoints.range(from..to) {
-        if !include(dp) {
-            continue;
-        }
         high = Some(high.map_or(dp.kline.high, |value| value.max(dp.kline.high)));
         low = Some(low.map_or(dp.kline.low, |value| value.min(dp.kline.low)));
-        for (price, trades) in &dp.footprint.trades {
-            let bin_units = price.units.div_euclid(row_units).saturating_mul(row_units);
-            let bin = bins.entry(bin_units).or_default();
-            bin.buy += trades.buy_qty.to_f64();
-            bin.sell += trades.sell_qty.to_f64();
+        match source(dp) {
+            ProfileCandleSource::Trades => {
+                for (price, trades) in &dp.footprint.trades {
+                    let bin_units = price.units.div_euclid(row_units).saturating_mul(row_units);
+                    let bin = bins.entry(bin_units).or_default();
+                    bin.buy += trades.buy_qty.to_f64();
+                    bin.sell += trades.sell_qty.to_f64();
+                }
+            }
+            ProfileCandleSource::Estimate => {
+                add_estimated_candle_volume(&mut bins, &dp.kline, row_units);
+            }
         }
     }
 
@@ -5510,8 +5559,11 @@ fn candle_bubble_clusters(
     use data::chart::kline::TradeCoverage;
 
     let has_trades = config.use_raw_trades_when_available && !dp.trade_sequence.is_empty();
-    let has_summary =
-        dp.bubble_summary.algorithm_version == data::chart::kline::BUBBLE_SUMMARY_ALGORITHM_VERSION;
+    // A fresh candle starts with an empty summary tagged with the current
+    // algorithm version, so an empty summary must not hide live trades.
+    let has_summary = dp.bubble_summary.algorithm_version
+        == data::chart::kline::BUBBLE_SUMMARY_ALGORITHM_VERSION
+        && !dp.bubble_summary.candidates.is_empty();
     let cluster_trades = || {
         cluster_volume_bubble_trades(
             &dp.trade_sequence,
@@ -7721,8 +7773,63 @@ mod tests {
     fn profile_config(mode: SessionProfileMode) -> FixedRangeVolumeProfileConfig {
         FixedRangeVolumeProfileConfig {
             mode,
+            // Pin one-tick rows so these tests do not depend on UI defaults.
+            row_size_ticks: 1,
             ..FixedRangeVolumeProfileConfig::default()
         }
+    }
+
+    #[test]
+    fn partial_profile_estimates_candles_whose_trades_are_not_loaded_yet() {
+        let step = profile_tick();
+        let loaded = Kline {
+            time: UnixMs::new(0),
+            open: Price::from_f64(100.0),
+            high: Price::from_f64(101.0),
+            low: Price::from_f64(99.0),
+            close: Price::from_f64(100.5),
+            volume: exchange::Volume::BuySell(Qty::from_f64(3.0), Qty::from_f64(1.0)),
+        };
+        let pending = Kline {
+            time: UnixMs::new(60_000),
+            open: Price::from_f64(105.0),
+            high: Price::from_f64(110.0),
+            low: Price::from_f64(105.0),
+            close: Price::from_f64(109.0),
+            volume: exchange::Volume::BuySell(Qty::from_f64(6.0), Qty::from_f64(2.0)),
+        };
+        let series =
+            TimeSeries::<KlineDataPoint>::new(exchange::Timeframe::M1, step, &[loaded, pending])
+                .with_trades(&[
+                    profile_trade(1, 1_000, 100.0, 3.0, false),
+                    profile_trade(2, 2_000, 100.0, 1.0, true),
+                ]);
+        let data = PlotData::TimeBased(series);
+
+        let profile = build_partial_fixed_range_volume_profile(
+            &data,
+            UnixMs::new(0),
+            UnixMs::new(120_000),
+            step,
+            &profile_config(SessionProfileMode::DeltaVolume),
+        )
+        .expect("profile covering both candles");
+
+        // The whole selected range is covered, not only the loaded candle.
+        assert_eq!(profile.high, Price::from_f64(110.0));
+        assert_eq!(profile.low, Price::from_f64(99.0));
+        let volume: f64 = profile.rows.iter().map(|(_, row)| row.volume()).sum();
+        let delta: f64 = profile.rows.iter().map(|(_, row)| row.delta()).sum();
+        assert!((volume - 12.0).abs() < 1e-6, "volume {volume}");
+        assert!((delta - 6.0).abs() < 1e-6, "delta {delta}");
+        // The estimate spreads the pending candle over its own high-low range.
+        assert!(
+            profile
+                .rows
+                .iter()
+                .filter(|(price, _)| price.to_f64() > 104.0)
+                .all(|(price, _)| (105.0..=110.1).contains(&price.to_f64()))
+        );
     }
 
     fn profile_tick() -> PriceStep {
