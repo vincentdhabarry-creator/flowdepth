@@ -238,6 +238,30 @@ impl State {
         })
     }
 
+    /// The ticker of a loaded candlestick/footprint chart and the drawings
+    /// it shares with the ticker's other charts.
+    pub fn shared_drawings(&self) -> Option<(TickerInfo, crate::chart::kline::SharedDrawings)> {
+        let Content::Kline { chart: Some(c), .. } = &self.content else {
+            return None;
+        };
+        Some((self.stream_pair()?, c.shared_drawings()))
+    }
+
+    /// Mirrors another chart's shared drawings when this pane shows the same
+    /// ticker.
+    pub fn apply_shared_drawings(
+        &mut self,
+        ticker: TickerInfo,
+        shared: &crate::chart::kline::SharedDrawings,
+    ) {
+        if self.stream_pair() != Some(ticker) {
+            return;
+        }
+        if let Content::Kline { chart: Some(c), .. } = &mut self.content {
+            c.apply_shared_drawings(shared);
+        }
+    }
+
     pub fn stream_pair_kind(&self) -> Option<StreamPairKind> {
         if matches!(self.content, Content::Gex { .. } | Content::News(_)) {
             return None;

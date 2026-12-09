@@ -11,8 +11,8 @@ use data::chart::indicator::{Indicator, KlineIndicator};
 use data::chart::kline::drawing::FixedRangeVolumeProfileConfig;
 use data::chart::kline::{
     BubbleColorMode, BubbleLabelContent, BubbleLabelMode, BubblePriceResponse, BubbleVolumeSummary,
-    ClusterKind, ClusterScaling, Config, FootprintStudy, FootprintSummary, KlineDataPoint,
-    KlineTrades, NPoc, PointOfControl, SessionProfileMode, SessionProfilePlacement,
+    ClusterKind, ClusterScaling, Config, FootprintStudy, FootprintSummary, GroupedTrades,
+    KlineDataPoint, KlineTrades, NPoc, PointOfControl, SessionProfileMode, SessionProfilePlacement,
     SessionVolumeProfileConfig, StabilizedBubbleThreshold, VolumeBubbleCluster, VolumeBubbleConfig,
     VolumeBubbleSession, VwapConfig, adaptive_bubble_threshold_baselines,
     apply_volume_bubble_budget, bubble_age_factor, classify_bubble_price_response,
@@ -36,6 +36,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{cell::RefCell, sync::Arc, time::Instant};
 
 mod drawing;
+pub use drawing::SharedDrawings;
 mod session_hours;
 mod tpo;
 
@@ -349,6 +350,8 @@ pub struct VolumeBubbleQtyScale {
     pub min: f64,
     pub max: f64,
     pub step: f64,
+    /// Threshold the chart is drawing bubbles with right now, once known.
+    pub current_threshold: Option<f64>,
 }
 
 impl KlineChart {
@@ -985,8 +988,28 @@ impl KlineChart {
             return None;
         }
 
+        // Custom-hours session profiles need only the session windows: fill
+        // those first (newest session first) so completed sessions show up
+        // without waiting for every off-session hour of today's REST backlog.
+        let session_gap = if svp_enabled {
+            session_profile_windows_newest_first(
+                &self.visual_config.session_volume_profile,
+                requested_from.as_u64(),
+                requested_to.as_u64(),
+            )
+            .into_iter()
+            .find_map(|(start, end)| {
+                self.latest_uncovered_trade_range(UnixMs::new(start), UnixMs::new(end))
+            })
+        } else {
+            None
+        };
+
         // Fetch the newest missing hour first so long sessions stay responsive.
-        let (from, to) = self.latest_uncovered_trade_range(requested_from, requested_to)?;
+        let (from, to) = match session_gap {
+            Some(gap) => gap,
+            None => self.latest_uncovered_trade_range(requested_from, requested_to)?,
+        };
         let chunk_from = UnixMs::new(from.as_u64().max(to.as_u64().saturating_sub(60 * 60_000)));
         let range = FetchRange::Trades(chunk_from, to);
         log::info!(
@@ -1783,14 +1806,21 @@ impl KlineChart {
             PlotData::TickBased(_) => None,
         };
 
-        volume_bubble_qty_scale(max_bubble_qty_in_range(
+        let mut scale = volume_bubble_qty_scale(max_bubble_qty_in_range(
             &self.data_source,
             range.map_or(1, |(from, _)| from.as_u64()),
             range.map_or(0, |(_, to)| to.as_u64()),
             self.visual_config
                 .volume_bubbles
                 .use_raw_trades_when_available,
-        ))
+        ));
+        let stabilized = *self.stabilized_bubble_threshold.borrow();
+        scale.current_threshold = stabilized
+            .last_update
+            .is_some()
+            .then_some(stabilized.value)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        scale
     }
 
     pub fn gex_proxy_available(&self) -> bool {
@@ -4469,6 +4499,8 @@ struct VwapPoint {
     value: Price,
     upper: Price,
     lower: Price,
+    upper_second: Price,
+    lower_second: Price,
 }
 
 fn build_vwap_sessions(
@@ -4519,6 +4551,8 @@ fn build_vwap_sessions(
                 value: Price::from_f64(vwap),
                 upper: Price::from_f64(vwap + band),
                 lower: Price::from_f64(vwap - band),
+                upper_second: Price::from_f64(vwap + 2.0 * band),
+                lower_second: Price::from_f64(vwap - 2.0 * band),
             });
         }
     }
@@ -4572,6 +4606,12 @@ fn draw_vwap_overlay(
             draw_series(frame, |point| point.upper, band_color, 0.8);
             draw_series(frame, |point| point.lower, band_color, 0.8);
         }
+        let second_band = config.show_bands && config.show_second_band;
+        let second_band_color = band_color.scale_alpha(0.7);
+        if second_band {
+            draw_series(frame, |point| point.upper_second, second_band_color, 0.8);
+            draw_series(frame, |point| point.lower_second, second_band_color, 0.8);
+        }
         if config.show_labels
             && let Some(last) = points.last()
         {
@@ -4601,6 +4641,26 @@ fn draw_vwap_overlay(
                     Point::new(x, price_to_y(last.lower)),
                     7.0,
                     band_color,
+                    Alignment::Start,
+                    Alignment::Center,
+                );
+            }
+            if second_band {
+                draw_cluster_text(
+                    frame,
+                    "+2σ",
+                    Point::new(x, price_to_y(last.upper_second)),
+                    7.0,
+                    second_band_color,
+                    Alignment::Start,
+                    Alignment::Center,
+                );
+                draw_cluster_text(
+                    frame,
+                    "-2σ",
+                    Point::new(x, price_to_y(last.lower_second)),
+                    7.0,
+                    second_band_color,
                     Alignment::Start,
                     Alignment::Center,
                 );
@@ -4684,6 +4744,40 @@ fn session_profile_range_start(config: &SessionVolumeProfileConfig, earliest: u6
     } else {
         start
     }
+}
+
+/// Custom-hours session windows overlapping `[from, to)`, clipped to it,
+/// newest first. Empty when the profile uses plain fixed intervals.
+fn session_profile_windows_newest_first(
+    config: &SessionVolumeProfileConfig,
+    from: u64,
+    to: u64,
+) -> Vec<(u64, u64)> {
+    const MAX_SESSIONS: usize = 64;
+
+    let mut windows = Vec::new();
+    if !config.custom_hours.enabled || to <= from {
+        return windows;
+    }
+    let mut cursor = to.saturating_sub(1);
+    while windows.len() < MAX_SESSIONS {
+        let open = session_hours::latest_open_at_or_before(config.custom_hours, cursor);
+        let Some((start, end)) = session_hours::window_containing(config.custom_hours, open) else {
+            break;
+        };
+        if end <= from {
+            break;
+        }
+        let clipped = (start.max(from), end.min(to));
+        if clipped.0 < clipped.1 {
+            windows.push(clipped);
+        }
+        if start == 0 || start >= cursor.saturating_add(1) {
+            break;
+        }
+        cursor = start - 1;
+    }
+    windows
 }
 
 /// The `[start, end)` session a candle opening at `timestamp` belongs to.
@@ -6219,6 +6313,7 @@ fn volume_bubble_qty_scale(max_qty: Option<f64>) -> VolumeBubbleQtyScale {
         min: 0.0,
         max,
         step,
+        current_threshold: None,
     }
 }
 
@@ -6357,12 +6452,14 @@ fn draw_all_npocs(
 
     let candle_lane_factor: f32 = match layout.cluster {
         ClusterKind::VolumeProfile | ClusterKind::DeltaProfile => 0.25,
-        ClusterKind::BidAsk | ClusterKind::Table => 1.0,
+        ClusterKind::BidAsk | ClusterKind::Table | ClusterKind::Orderflow => 1.0,
     };
 
     let start_x_for = |cell_center_x: f32| -> f32 {
         match layout.cluster {
-            ClusterKind::Table => cell_center_x + (layout.cell_w / 2.0) - inset,
+            ClusterKind::Table | ClusterKind::Orderflow => {
+                cell_center_x + (layout.cell_w / 2.0) - inset
+            }
             ClusterKind::BidAsk => {
                 cell_center_x + (layout.candle_w / 2.0) + layout.gaps.candle_to_cluster
             }
@@ -6383,7 +6480,7 @@ fn draw_all_npocs(
 
     let wick_x_for = |cell_center_x: f32| -> f32 {
         match layout.cluster {
-            ClusterKind::BidAsk | ClusterKind::Table => cell_center_x,
+            ClusterKind::BidAsk | ClusterKind::Table | ClusterKind::Orderflow => cell_center_x,
             ClusterKind::VolumeProfile | ClusterKind::DeltaProfile => {
                 let content_left = (cell_center_x - (layout.cell_w / 2.0)) + inset;
                 let candle_lane_left = content_left
@@ -6400,7 +6497,7 @@ fn draw_all_npocs(
 
     let end_x_for = |cell_center_x: f32| -> f32 {
         match layout.cluster {
-            ClusterKind::Table => {
+            ClusterKind::Table | ClusterKind::Orderflow => {
                 let content_left = cell_center_x - (layout.cell_w / 2.0) + inset;
                 let content_right = cell_center_x + (layout.cell_w / 2.0) - inset;
                 let table_layout = TableLayout::new(
@@ -6623,6 +6720,29 @@ fn draw_clusters(
                 layout.candle_w,
                 kline,
                 layout.pal,
+            );
+        }
+        ClusterKind::Orderflow => {
+            let tl = TableLayout::new(
+                content_left,
+                content_right,
+                layout.candle_w,
+                layout.gaps,
+                imbalance.is_some(),
+            );
+            let area = TableArea::new(frame, &price_to_y, &tl, layout.candle_w, kline, layout.pal);
+            table_layout = Some(tl);
+            draw_orderflow_cells(
+                frame,
+                &price_to_y,
+                &area,
+                layout,
+                text_size,
+                step,
+                show_text,
+                imbalance.unwrap_or(ORDERFLOW_DEFAULT_IMBALANCE),
+                kline,
+                footprint,
             );
         }
         ClusterKind::Table => {
@@ -6885,7 +7005,7 @@ fn draw_clusters(
         let summary_layout = FootprintSummaryLayout::new(layout.cell_h, scaling);
 
         let summary_x = match layout.cluster {
-            ClusterKind::Table => {
+            ClusterKind::Table | ClusterKind::Orderflow => {
                 let tl = table_layout
                     .as_ref()
                     .expect("TableLayout must be set for Table cluster");
@@ -6928,6 +7048,345 @@ fn draw_clusters(
             delta_color,
             Alignment::Center,
             Alignment::Start,
+        );
+    }
+}
+
+/// Imbalance settings used by the Orderflow footprint when no Imbalance study
+/// is configured: 300 % diagonal ratio, zero cells ignored.
+const ORDERFLOW_DEFAULT_IMBALANCE: (usize, Option<usize>, bool) = (200, None, true);
+/// Orderflow footprint colours. Fixed rather than themed so each signal keeps
+/// its own hue: delta is blue/red, imbalances green/magenta, the POC yellow
+/// and absorption white — none can be mistaken for another.
+const ORDERFLOW_DELTA_BUY: Color = Color::from_rgb8(46, 124, 255);
+const ORDERFLOW_DELTA_SELL: Color = Color::from_rgb8(235, 60, 52);
+const ORDERFLOW_IMBALANCE_BUY: Color = Color::from_rgb8(40, 230, 110);
+const ORDERFLOW_IMBALANCE_SELL: Color = Color::from_rgb8(255, 45, 170);
+const ORDERFLOW_POC: Color = Color::from_rgb8(255, 214, 0);
+const ORDERFLOW_ABSORPTION: Color = Color::WHITE;
+/// Consecutive imbalanced rows on one side that make a stacked imbalance.
+const STACKED_IMBALANCE_MIN_ROWS: usize = 3;
+/// Rows from the bar's extreme in which absorption is looked for.
+const ABSORPTION_EXTREME_ROWS: usize = 2;
+/// Minimum share of the bar's volume traded aggressively at the absorbing row.
+const ABSORPTION_MIN_SHARE: f64 = 0.12;
+
+/// A row where aggressive orders hit a passive wall without moving price:
+/// heavy selling at the bar's low with a close in the upper half (sellers
+/// absorbed, `Sell`), or heavy buying at the high with a close in the lower
+/// half (buyers absorbed, `Buy`).
+fn footprint_absorptions(footprint: &KlineTrades, kline: &Kline) -> Vec<(Price, ImbalanceSide)> {
+    let mut prices: Vec<Price> = footprint.trades.keys().copied().collect();
+    if prices.len() < ABSORPTION_EXTREME_ROWS * 2 {
+        return Vec::new();
+    }
+    prices.sort();
+    let total: f64 = footprint
+        .trades
+        .values()
+        .map(|group| group.total_qty().to_f64())
+        .sum();
+    let range = kline.high.to_f64() - kline.low.to_f64();
+    if total <= 0.0 || range <= 0.0 {
+        return Vec::new();
+    }
+    let close_position = (kline.close.to_f64() - kline.low.to_f64()) / range;
+    let mut found = Vec::new();
+
+    let strongest = |rows: &[Price], qty: &dyn Fn(&GroupedTrades) -> f64| {
+        rows.iter()
+            .filter_map(|price| {
+                footprint
+                    .trades
+                    .get(price)
+                    .map(|group| (*price, qty(group)))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, qty)| *qty >= total * ABSORPTION_MIN_SHARE)
+            .map(|(price, _)| price)
+    };
+
+    if close_position >= 0.5
+        && let Some(price) = strongest(&prices[..ABSORPTION_EXTREME_ROWS], &|group| {
+            group.sell_qty.to_f64()
+        })
+    {
+        found.push((price, ImbalanceSide::Sell));
+    }
+    if close_position <= 0.5
+        && let Some(price) = strongest(
+            &prices[prices.len() - ABSORPTION_EXTREME_ROWS..],
+            &|group| group.buy_qty.to_f64(),
+        )
+    {
+        found.push((price, ImbalanceSide::Buy));
+    }
+    found
+}
+
+/// Runs of at least `STACKED_IMBALANCE_MIN_ROWS` consecutive imbalanced rows,
+/// as `(lowest, highest)` prices.
+fn stacked_imbalance_runs(mut prices: Vec<Price>, step: PriceStep) -> Vec<(Price, Price)> {
+    prices.sort();
+    prices.dedup();
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for index in 1..=prices.len() {
+        let continues =
+            index < prices.len() && prices[index] == prices[index - 1].add_steps(1, step);
+        if !continues {
+            if index - start >= STACKED_IMBALANCE_MIN_ROWS {
+                runs.push((prices[start], prices[index - 1]));
+            }
+            start = index;
+        }
+    }
+    runs
+}
+
+/// Orderflow footprint cell: sell x buy numbers drawn over the bar's own
+/// delta profile (left half, from the centre line) and volume profile (right
+/// half). Imbalanced numbers sit on a coloured pill, stacked imbalances get a
+/// side bar, the POC a yellow frame and absorption rows a white halo.
+#[allow(clippy::too_many_arguments)]
+fn draw_orderflow_cells(
+    frame: &mut canvas::Frame,
+    price_to_y: &impl Fn(Price) -> f32,
+    area: &TableArea,
+    layout: &FootprintCellLayout<'_>,
+    text_size: f32,
+    step: PriceStep,
+    show_text: bool,
+    imbalance: (usize, Option<usize>, bool),
+    kline: &Kline,
+    footprint: &KlineTrades,
+) {
+    let pal = layout.pal;
+    let half = area.width() / 2.0;
+    if half <= 0.0 {
+        return;
+    }
+    let center_x = area.table_left + half;
+    let (max_total, max_abs_delta) =
+        footprint
+            .trades
+            .values()
+            .fold((0.0_f64, 0.0_f64), |(total, delta), group| {
+                (
+                    total.max(group.total_qty().to_f64()),
+                    delta.max(group.delta_qty().to_f64().abs()),
+                )
+            });
+    let (threshold, color_scale, ignore_zeros) = imbalance;
+    let text_color = pal.background.weakest.text;
+    let volume_color = pal.primary.base.color;
+    let grid_color = text_color.scale_alpha(0.12);
+    // A thin gap between rows replaces grid lines; rounded bars.
+    let row_gap = (layout.cell_h * 0.12).min(1.5);
+    let bar_h = (layout.cell_h - row_gap).max(0.5);
+    let radius = (bar_h * 0.25).min(3.0);
+    let rounded = |frame: &mut canvas::Frame, x: f32, y: f32, w: f32, color: Color| {
+        if w > 0.0 {
+            frame.fill(
+                &Path::rounded_rectangle(Point::new(x, y), Size::new(w, bar_h), radius.into()),
+                color,
+            );
+        }
+    };
+    let mut buy_imbalances = Vec::new();
+    let mut sell_imbalances = Vec::new();
+
+    for (price, group) in &footprint.trades {
+        let buy_qty = group.buy_qty.to_f64();
+        let sell_qty = group.sell_qty.to_f64();
+        let total = buy_qty + sell_qty;
+        let delta = buy_qty - sell_qty;
+        let y = price_to_y(*price);
+        let row_top = y - (layout.cell_h / 2.0);
+        let bar_top = row_top + row_gap / 2.0;
+
+        // Left half: delta of the row, growing left from the centre line;
+        // stronger delta reads both longer and more saturated.
+        if max_abs_delta > 0.0 && delta != 0.0 {
+            let intensity = (delta.abs() / max_abs_delta) as f32;
+            let color = if delta > 0.0 {
+                ORDERFLOW_DELTA_BUY
+            } else {
+                ORDERFLOW_DELTA_SELL
+            };
+            let width = intensity * (half - 1.0);
+            rounded(
+                frame,
+                center_x - 1.0 - width,
+                bar_top,
+                width,
+                color.scale_alpha(0.22 + 0.5 * intensity),
+            );
+        }
+        // Right half: the row's volume, the bar's own volume profile.
+        if max_total > 0.0 {
+            let intensity = (total / max_total) as f32;
+            let is_poc = total >= max_total;
+            let width = intensity * (half - 1.0);
+            rounded(
+                frame,
+                center_x + 1.0,
+                bar_top,
+                width,
+                volume_color.scale_alpha(if is_poc {
+                    0.62
+                } else {
+                    0.10 + 0.30 * intensity
+                }),
+            );
+            if is_poc {
+                frame.stroke(
+                    &Path::rounded_rectangle(
+                        Point::new(area.table_left, bar_top),
+                        Size::new(half * 2.0, bar_h),
+                        radius.into(),
+                    ),
+                    Stroke::default().with_color(ORDERFLOW_POC).with_width(1.5),
+                );
+            }
+        }
+
+        let sell_imbalanced = ImbalanceSide::Sell
+            .color_alpha(
+                footprint,
+                *price,
+                sell_qty,
+                step,
+                threshold,
+                color_scale,
+                ignore_zeros,
+            )
+            .is_some();
+        let buy_imbalanced = ImbalanceSide::Buy
+            .color_alpha(
+                footprint,
+                *price,
+                buy_qty,
+                step,
+                threshold,
+                color_scale,
+                ignore_zeros,
+            )
+            .is_some();
+        // Imbalanced numbers sit on a tinted pill next to the centre line.
+        let pill_w = (half * 0.55).max(0.0);
+        if sell_imbalanced {
+            sell_imbalances.push(*price);
+            rounded(
+                frame,
+                center_x - 1.0 - pill_w,
+                bar_top,
+                pill_w,
+                ORDERFLOW_IMBALANCE_SELL,
+            );
+        }
+        if buy_imbalanced {
+            buy_imbalances.push(*price);
+            rounded(
+                frame,
+                center_x + 1.0,
+                bar_top,
+                pill_w,
+                ORDERFLOW_IMBALANCE_BUY,
+            );
+        }
+
+        if show_text {
+            // The pill carries the side's colour; the number on it must
+            // stay readable, so it takes the strongest text colour.
+            let bright = |side: ImbalanceSide| match side {
+                // Black on the bright green pill, white on the magenta one.
+                ImbalanceSide::Buy => Color::BLACK,
+                ImbalanceSide::Sell => Color::WHITE,
+            };
+            draw_cluster_text(
+                frame,
+                &abbr_large_numbers(sell_qty),
+                Point::new(center_x - 3.0, y),
+                text_size,
+                if sell_imbalanced {
+                    bright(ImbalanceSide::Sell)
+                } else {
+                    text_color
+                },
+                Alignment::End,
+                Alignment::Center,
+            );
+            draw_cluster_text(
+                frame,
+                &abbr_large_numbers(buy_qty),
+                Point::new(center_x + 3.0, y),
+                text_size,
+                if buy_imbalanced {
+                    bright(ImbalanceSide::Buy)
+                } else {
+                    text_color
+                },
+                Alignment::Start,
+                Alignment::Center,
+            );
+        }
+    }
+
+    frame.fill_rectangle(
+        Point::new(center_x - 0.5, price_to_y(kline.high) - layout.cell_h / 2.0),
+        Size::new(
+            1.0,
+            (price_to_y(kline.low) - price_to_y(kline.high)).abs() + layout.cell_h,
+        ),
+        grid_color,
+    );
+
+    // Stacked imbalances: a solid bar beside the table over the whole run.
+    let bar_width = 3.0;
+    let gap = 1.5;
+    for (side, prices) in [
+        (ImbalanceSide::Sell, sell_imbalances),
+        (ImbalanceSide::Buy, buy_imbalances),
+    ] {
+        for (low, high) in stacked_imbalance_runs(prices, step) {
+            let top = price_to_y(high) - layout.cell_h / 2.0;
+            let bottom = price_to_y(low) + layout.cell_h / 2.0;
+            let (x, color) = match side {
+                ImbalanceSide::Sell => {
+                    (area.table_left - gap - bar_width, ORDERFLOW_IMBALANCE_SELL)
+                }
+                ImbalanceSide::Buy => (area.table_right + gap, ORDERFLOW_IMBALANCE_BUY),
+            };
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, top.min(bottom)),
+                    Size::new(bar_width, (bottom - top).abs()),
+                    (bar_width / 2.0).into(),
+                ),
+                color,
+            );
+        }
+    }
+
+    // Absorption: a white halo around the absorbing half-cell.
+    for (price, side) in footprint_absorptions(footprint, kline) {
+        let bar_top = price_to_y(price) - (layout.cell_h / 2.0) + row_gap / 2.0;
+        let left = match side {
+            ImbalanceSide::Sell => area.table_left,
+            ImbalanceSide::Buy => center_x,
+        };
+        let halo = Path::rounded_rectangle(
+            Point::new(left + 0.75, bar_top),
+            Size::new(half - 1.5, bar_h),
+            radius.into(),
+        );
+        frame.fill(&halo, ORDERFLOW_ABSORPTION.scale_alpha(0.18));
+        frame.stroke(
+            &halo,
+            Stroke::default()
+                .with_color(ORDERFLOW_ABSORPTION)
+                .with_width(2.0),
         );
     }
 }
@@ -7161,7 +7620,7 @@ fn draw_crosshair_tooltip(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImbalanceSide {
     Buy,
     Sell,
@@ -7607,6 +8066,189 @@ mod tests {
         assert_eq!(session_profile_range_start(&config, earliest), 10 * DAY);
         config.extend_levels = true;
         assert_eq!(session_profile_range_start(&config, earliest), 9 * DAY);
+    }
+
+    #[test]
+    fn custom_session_windows_are_listed_newest_first_and_clipped() {
+        const HOUR: u64 = 60 * 60_000;
+        const DAY: u64 = 24 * HOUR;
+        let mut config = SessionVolumeProfileConfig {
+            custom_hours: data::chart::kline::SessionHours {
+                enabled: true,
+                start_minute: 9 * 60,
+                end_minute: 17 * 60,
+                timezone: data::chart::kline::SessionTimezone::Utc,
+            },
+            ..SessionVolumeProfileConfig::default()
+        };
+        let from = 10 * DAY + 12 * HOUR;
+        let to = 12 * DAY + 10 * HOUR;
+        assert_eq!(
+            session_profile_windows_newest_first(&config, from, to),
+            vec![
+                (12 * DAY + 9 * HOUR, 12 * DAY + 10 * HOUR),
+                (11 * DAY + 9 * HOUR, 11 * DAY + 17 * HOUR),
+                (10 * DAY + 12 * HOUR, 10 * DAY + 17 * HOUR),
+            ]
+        );
+        // Before the session opens, the newest window is yesterday's.
+        assert_eq!(
+            session_profile_windows_newest_first(&config, 11 * DAY, 12 * DAY + 5 * HOUR),
+            vec![(11 * DAY + 9 * HOUR, 11 * DAY + 17 * HOUR)]
+        );
+        config.custom_hours.enabled = false;
+        assert!(session_profile_windows_newest_first(&config, from, to).is_empty());
+    }
+
+    fn orderflow_test_step() -> PriceStep {
+        let ticker_info = TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        PriceStep::from(ticker_info.min_ticksize)
+    }
+
+    /// Footprint whose row `i` sits `i` steps above 100 with `(sell, buy)`.
+    fn orderflow_footprint(rows: &[(f64, f64)], step: PriceStep) -> (KlineTrades, Vec<Price>) {
+        let base = Price::from_f64(100.0);
+        let mut footprint = KlineTrades::new();
+        let mut prices = Vec::new();
+        for (index, (sell, buy)) in rows.iter().enumerate() {
+            let price = base.add_steps(index as i64, step);
+            prices.push(price);
+            footprint.trades.insert(
+                price,
+                GroupedTrades {
+                    sell_qty: Qty::from_f64(*sell),
+                    buy_qty: Qty::from_f64(*buy),
+                    ..GroupedTrades::default()
+                },
+            );
+        }
+        (footprint, prices)
+    }
+
+    fn orderflow_kline(prices: &[Price], close: Price) -> Kline {
+        Kline {
+            time: UnixMs::new(0),
+            open: prices[prices.len() / 2],
+            high: *prices.last().unwrap(),
+            low: prices[0],
+            close,
+            volume: exchange::Volume::empty_buy_sell(),
+        }
+    }
+
+    #[test]
+    fn heavy_selling_at_the_low_with_a_high_close_is_absorption() {
+        let step = orderflow_test_step();
+        let rows = [(30.0, 2.0), (5.0, 4.0), (3.0, 5.0), (2.0, 6.0), (1.0, 3.0)];
+        let (footprint, prices) = orderflow_footprint(&rows, step);
+
+        let high_close = orderflow_kline(&prices, prices[4]);
+        assert_eq!(
+            footprint_absorptions(&footprint, &high_close),
+            vec![(prices[0], ImbalanceSide::Sell)]
+        );
+
+        // Same selling but the bar closes on its low: sellers won, no absorption.
+        let low_close = orderflow_kline(&prices, prices[0]);
+        assert!(footprint_absorptions(&footprint, &low_close).is_empty());
+    }
+
+    #[test]
+    fn heavy_buying_at_the_high_with_a_low_close_is_absorption() {
+        let step = orderflow_test_step();
+        let rows = [(3.0, 1.0), (6.0, 2.0), (5.0, 3.0), (4.0, 5.0), (2.0, 30.0)];
+        let (footprint, prices) = orderflow_footprint(&rows, step);
+        let kline = orderflow_kline(&prices, prices[0]);
+        assert_eq!(
+            footprint_absorptions(&footprint, &kline),
+            vec![(prices[4], ImbalanceSide::Buy)]
+        );
+    }
+
+    #[test]
+    fn small_volume_at_the_extreme_is_not_absorption() {
+        let step = orderflow_test_step();
+        let rows = [
+            (1.0, 2.0),
+            (2.0, 2.0),
+            (20.0, 20.0),
+            (20.0, 20.0),
+            (1.0, 3.0),
+        ];
+        let (footprint, prices) = orderflow_footprint(&rows, step);
+        let kline = orderflow_kline(&prices, prices[4]);
+        assert!(footprint_absorptions(&footprint, &kline).is_empty());
+    }
+
+    #[test]
+    fn stacked_imbalances_need_three_consecutive_rows() {
+        let step = orderflow_test_step();
+        let base = Price::from_f64(100.0);
+        let at = |steps: i64| base.add_steps(steps, step);
+        let runs = stacked_imbalance_runs(vec![at(5), at(0), at(1), at(2), at(6), at(9)], step);
+        assert_eq!(runs, vec![(at(0), at(2))]);
+        let runs = stacked_imbalance_runs(vec![at(3), at(4), at(5), at(6)], step);
+        assert_eq!(runs, vec![(at(3), at(6))]);
+    }
+
+    #[test]
+    fn shared_drawings_replace_levels_and_keep_chart_local_drawings() {
+        use data::chart::kline::drawing::{
+            Drawing, DrawingAnchor, DrawingGeometry, DrawingStyle, DrawingX,
+        };
+        let drawing = |id, geometry| Drawing {
+            id,
+            geometry,
+            style: DrawingStyle::default(),
+            visible: true,
+        };
+        let level = |price: f64| DrawingGeometry::HorizontalLine {
+            price: Price::from_f64(price),
+        };
+        let profile = DrawingGeometry::FixedRangeVolumeProfile {
+            first: UnixMs::new(1_000),
+            second: UnixMs::new(2_000),
+        };
+        let stroke = DrawingGeometry::Freehand {
+            points: vec![DrawingAnchor {
+                x: DrawingX::Time(UnixMs::new(1_000)),
+                price: Price::from_f64(100.0),
+            }],
+        };
+
+        let mut source = empty_candlestick_chart(&[], None);
+        source.set_drawings(vec![drawing(1, level(100.0)), drawing(2, profile.clone())]);
+        let shared = source.shared_drawings();
+        // The anchored profile stays on its own chart.
+        assert_eq!(shared.drawings.len(), 1);
+        assert_eq!(shared.drawings[0].geometry, level(100.0));
+
+        let mut target = empty_candlestick_chart(&[], None);
+        target.set_drawings(vec![drawing(1, stroke.clone()), drawing(2, level(90.0))]);
+        assert!(target.apply_shared_drawings(&shared));
+        let geometries: Vec<_> = target
+            .drawings()
+            .into_iter()
+            .map(|drawing| drawing.geometry)
+            .collect();
+        assert_eq!(geometries, vec![stroke, level(100.0)]);
+        let mut ids: Vec<_> = target.drawings().iter().map(|drawing| drawing.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 2);
+
+        // Already in sync: nothing to do.
+        assert!(!target.apply_shared_drawings(&shared));
+        assert_eq!(target.shared_drawings(), shared);
+
+        // Deleting the level on the source removes it on the target.
+        source.set_drawings(vec![drawing(2, profile)]);
+        assert!(target.apply_shared_drawings(&source.shared_drawings()));
+        assert_eq!(target.drawings().len(), 1);
     }
 
     #[test]

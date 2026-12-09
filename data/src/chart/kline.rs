@@ -395,7 +395,7 @@ impl GroupedTrades {
         match cluster_kind {
             ClusterKind::BidAsk | ClusterKind::Table => self.buy_qty.max(self.sell_qty),
             ClusterKind::DeltaProfile => self.buy_qty.abs_diff(self.sell_qty),
-            ClusterKind::VolumeProfile => self.total_qty(),
+            ClusterKind::VolumeProfile | ClusterKind::Orderflow => self.total_qty(),
         }
     }
 }
@@ -800,10 +800,14 @@ pub enum ClusterKind {
     VolumeProfile,
     DeltaProfile,
     Table,
+    /// Bid x ask numbers over a per-bar delta profile (left half) and
+    /// volume profile (right half), with imbalances and absorption marked.
+    Orderflow,
 }
 
 impl ClusterKind {
-    pub const ALL: [ClusterKind; 4] = [
+    pub const ALL: [ClusterKind; 5] = [
+        ClusterKind::Orderflow,
         ClusterKind::BidAsk,
         ClusterKind::VolumeProfile,
         ClusterKind::DeltaProfile,
@@ -815,7 +819,7 @@ impl ClusterKind {
         match self {
             ClusterKind::VolumeProfile | ClusterKind::DeltaProfile => 80.0,
             ClusterKind::BidAsk => 120.0,
-            ClusterKind::Table => 100.0,
+            ClusterKind::Table | ClusterKind::Orderflow => 100.0,
         }
     }
 }
@@ -827,6 +831,7 @@ impl std::fmt::Display for ClusterKind {
             ClusterKind::VolumeProfile => write!(f, "Volume Profile"),
             ClusterKind::DeltaProfile => write!(f, "Delta Profile"),
             ClusterKind::Table => write!(f, "Table"),
+            ClusterKind::Orderflow => write!(f, "Orderflow"),
         }
     }
 }
@@ -919,6 +924,8 @@ pub struct VwapConfig {
     pub line_width: f32,
     pub show_bands: bool,
     pub band_multiplier: f32,
+    /// Draws a second pair of bands at twice the first band's distance.
+    pub show_second_band: bool,
     pub show_labels: bool,
 }
 
@@ -929,6 +936,7 @@ impl Default for VwapConfig {
             line_width: 1.6,
             show_bands: true,
             band_multiplier: 1.0,
+            show_second_band: false,
             show_labels: true,
         }
     }

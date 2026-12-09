@@ -70,6 +70,20 @@ pub(super) fn view<'a>(pane: pane_grid::Pane, cfg: KlineConfig) -> Element<'a, M
                 },
             )
         });
+    let second_band = checkbox(vwap.show_second_band)
+        .label("Second band (2x)")
+        .on_toggle(move |show_second_band| {
+            config_message(
+                pane,
+                KlineConfig {
+                    vwap: data::chart::kline::VwapConfig {
+                        show_second_band,
+                        ..vwap
+                    },
+                    ..cfg
+                },
+            )
+        });
     let labels = checkbox(vwap.show_labels)
         .label("Labels")
         .on_toggle(move |show_labels| {
@@ -84,7 +98,8 @@ pub(super) fn view<'a>(pane: pane_grid::Pane, cfg: KlineConfig) -> Element<'a, M
                 },
             )
         });
-    sections = sections.push(column![anchor, width, multiplier, bands, labels].spacing(6));
+    sections =
+        sections.push(column![anchor, width, multiplier, bands, second_band, labels].spacing(6));
 
     sections.into()
 }

@@ -900,8 +900,23 @@ impl Dashboard {
                             }
                         }
                     }
+                    let shares_drawings = matches!(
+                        &local,
+                        pane::Event::ChartInteraction(crate::chart::Message::Drawing(_))
+                    );
+                    let shared_before = if shares_drawings {
+                        self.adopt_shared_drawings(main_window.id, window, pane)
+                    } else {
+                        None
+                    };
+                    let effect = self
+                        .get_mut_pane(main_window.id, window, pane)
+                        .map(|state| state.update(local));
+                    if let Some(before) = shared_before {
+                        self.mirror_shared_drawings(main_window.id, window, pane, &before);
+                    }
                     if let Some(state) = self.get_mut_pane(main_window.id, window, pane) {
-                        let Some(effect) = state.update(local) else {
+                        let Some(effect) = effect.flatten() else {
                             return (Task::none(), None);
                         };
 
@@ -1307,6 +1322,72 @@ impl Dashboard {
             self.popout
                 .get_mut(&window)
                 .and_then(|(panes, _)| panes.get_mut(pane))
+        }
+    }
+
+    /// Before a chart's drawings are edited: pull in shared drawings that
+    /// only exist on the ticker's other charts (e.g. drawn before sharing
+    /// existed), so the edit below cannot wipe them. Returns the chart's
+    /// shared drawings as they stand before the edit.
+    fn adopt_shared_drawings(
+        &mut self,
+        main_window: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+    ) -> Option<crate::chart::kline::SharedDrawings> {
+        let (ticker, mut shared) = self
+            .get_pane(main_window, window, pane)?
+            .shared_drawings()?;
+        let original = shared.clone();
+        let mut adopted = false;
+        for (other_window, other_pane, state) in self.iter_all_panes(main_window) {
+            if (other_window, other_pane) == (window, pane) {
+                continue;
+            }
+            let Some((other_ticker, other)) = state.shared_drawings() else {
+                continue;
+            };
+            if other_ticker != ticker {
+                continue;
+            }
+            for drawing in other.drawings {
+                if !shared.drawings.contains(&drawing) {
+                    shared.drawings.push(drawing);
+                    adopted = true;
+                }
+            }
+        }
+        if adopted {
+            self.get_mut_pane(main_window, window, pane)?
+                .apply_shared_drawings(ticker, &shared);
+        }
+        // The pre-adoption set, so the mirror step sees a change and brings
+        // the ticker's other charts to the merged set as well.
+        Some(original)
+    }
+
+    /// After a chart's drawings were edited: mirror its shared drawings on
+    /// every other chart of the same ticker.
+    fn mirror_shared_drawings(
+        &mut self,
+        main_window: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        before: &crate::chart::kline::SharedDrawings,
+    ) {
+        let Some((ticker, shared)) = self
+            .get_pane(main_window, window, pane)
+            .and_then(pane::State::shared_drawings)
+        else {
+            return;
+        };
+        if shared == *before {
+            return;
+        }
+        for (other_window, other_pane, state) in self.iter_all_panes_mut(main_window) {
+            if (other_window, other_pane) != (window, pane) {
+                state.apply_shared_drawings(ticker, &shared);
+            }
         }
     }
 

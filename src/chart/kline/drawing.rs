@@ -47,6 +47,45 @@ pub(super) enum Draft {
     },
 }
 
+/// Drawings mirrored on every chart of one ticker (ids are not meaningful).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedDrawings {
+    pub drawings: Vec<Drawing>,
+    /// False when the source chart is not time-based: it is then only
+    /// authoritative for price levels, not for time-anchored drawings.
+    pub includes_time_anchored: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedKind {
+    /// Horizontal line: valid on any chart of the ticker.
+    PriceLevel,
+    /// Anchored to timestamps: valid on time-based charts only.
+    TimeAnchored,
+}
+
+/// Which drawings follow the ticker across charts. Freehand strokes and
+/// fixed-range profiles (whose data is loaded per chart) stay local.
+fn shared_kind(geometry: &DrawingGeometry) -> Option<SharedKind> {
+    let timed = |anchors: &[&DrawingAnchor]| {
+        anchors
+            .iter()
+            .all(|anchor| matches!(anchor.x, DrawingX::Time(_)))
+            .then_some(SharedKind::TimeAnchored)
+    };
+    match geometry {
+        DrawingGeometry::HorizontalLine { .. } => Some(SharedKind::PriceLevel),
+        DrawingGeometry::VerticalLine { x } => {
+            matches!(x, DrawingX::Time(_)).then_some(SharedKind::TimeAnchored)
+        }
+        DrawingGeometry::Rectangle { first, second }
+        | DrawingGeometry::Fibonacci { first, second }
+        | DrawingGeometry::TrendLine { first, second } => timed(&[first, second]),
+        DrawingGeometry::Text { anchor, .. } => timed(&[anchor]),
+        DrawingGeometry::Freehand { .. } | DrawingGeometry::FixedRangeVolumeProfile { .. } => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FloatingPanel {
     Toolbar,
@@ -157,6 +196,37 @@ impl KlineChart {
         let chart = self.state();
         drawing_canvas_center(bounds).x
             + (chart.interval_to_x(time.as_u64()) + chart.translation.x) * chart.scaling
+    }
+
+    /// Screen-space `(top, bottom)` of the candles a fixed-range profile
+    /// covers, i.e. the vertical extent of its drawn rows.
+    fn volume_profile_screen_y_span(
+        &self,
+        first: UnixMs,
+        second: UnixMs,
+        bounds: Rectangle,
+    ) -> Option<(f32, f32)> {
+        let data::chart::PlotData::TimeBased(timeseries) = &self.data_source else {
+            return None;
+        };
+        let (from, to) = (first.min(second), first.max(second));
+        let (high, low) = timeseries
+            .datapoints
+            .range(from..=to)
+            .map(|(_, dp)| (dp.kline.high, dp.kline.low))
+            .reduce(|(high, low), (h, l)| (high.max(h), low.min(l)))?;
+        let y_of = |price| {
+            self.drawing_screen_point(
+                DrawingAnchor {
+                    x: DrawingX::Time(from),
+                    price,
+                },
+                bounds,
+            )
+            .y
+        };
+        let (a, b) = (y_of(high), y_of(low));
+        Some((a.min(b), a.max(b)))
     }
 
     fn snap_volume_profile_time(&self, x: DrawingX) -> Option<UnixMs> {
@@ -1176,6 +1246,95 @@ impl KlineChart {
         self.drawings.selected = None;
         self.drawings.draft = None;
     }
+    /// The drawings this chart mirrors onto every chart of the same ticker.
+    pub fn shared_drawings(&self) -> SharedDrawings {
+        let time_based = matches!(self.chart.basis, Basis::Time(_));
+        SharedDrawings {
+            drawings: self
+                .drawings
+                .drawings
+                .iter()
+                .filter(|drawing| match shared_kind(&drawing.geometry) {
+                    Some(SharedKind::PriceLevel) => true,
+                    Some(SharedKind::TimeAnchored) => time_based,
+                    None => false,
+                })
+                .map(|drawing| Drawing {
+                    id: 0,
+                    ..drawing.clone()
+                })
+                .collect(),
+            includes_time_anchored: time_based,
+        }
+    }
+
+    /// Replaces this chart's shared drawings with `shared`, keeping its own
+    /// chart-local ones (freehand, anchored profiles). Returns whether
+    /// anything changed.
+    pub fn apply_shared_drawings(&mut self, shared: &SharedDrawings) -> bool {
+        let time_based = matches!(self.chart.basis, Basis::Time(_));
+        let replaces = |kind: Option<SharedKind>| match kind {
+            Some(SharedKind::PriceLevel) => true,
+            Some(SharedKind::TimeAnchored) => time_based && shared.includes_time_anchored,
+            None => false,
+        };
+        let incoming: Vec<&Drawing> = shared
+            .drawings
+            .iter()
+            .filter(|drawing| replaces(shared_kind(&drawing.geometry)))
+            .collect();
+        let same = |a: &Drawing, b: &Drawing| {
+            a.geometry == b.geometry && a.style == b.style && a.visible == b.visible
+        };
+        let current: Vec<&Drawing> = self
+            .drawings
+            .drawings
+            .iter()
+            .filter(|drawing| replaces(shared_kind(&drawing.geometry)))
+            .collect();
+        if current.len() == incoming.len() && current.iter().zip(&incoming).all(|(a, b)| same(a, b))
+        {
+            return false;
+        }
+
+        // Keep the id of a drawing that is unchanged so a selection survives.
+        let mut reusable: Vec<Drawing> = current.into_iter().cloned().collect();
+        let mut next: Vec<Drawing> = self
+            .drawings
+            .drawings
+            .iter()
+            .filter(|drawing| !replaces(shared_kind(&drawing.geometry)))
+            .cloned()
+            .collect();
+        for drawing in incoming {
+            let id = match reusable.iter().position(|own| same(own, drawing)) {
+                Some(index) => reusable.swap_remove(index).id,
+                None => {
+                    let id = self.drawings.next_id;
+                    self.drawings.next_id = self.drawings.next_id.saturating_add(1);
+                    id
+                }
+            };
+            next.push(Drawing {
+                id,
+                ..drawing.clone()
+            });
+        }
+        let exists = |id: u64| next.iter().any(|drawing| drawing.id == id);
+        if self.drawings.selected.is_some_and(|id| !exists(id)) {
+            self.drawings.selected = None;
+            self.drawings.settings_open = false;
+        }
+        if let Some(Draft::Moving { id, .. } | Draft::Resizing { id, .. }) = &self.drawings.draft
+            && !exists(*id)
+        {
+            self.drawings.draft = None;
+        }
+        self.drawings.drawings = next;
+        self.chart.cache.clear_all();
+        true
+    }
+
     pub fn drawing_text_input_id(&self) -> Option<iced::widget::Id> {
         matches!(self.drawings.draft, Some(Draft::Text { .. }))
             .then(|| self.drawings.text_input_id.clone())
@@ -1828,13 +1987,19 @@ fn hit_test(chart: &KlineChart, drawing: &Drawing, point: Point, bounds: Rectang
         DrawingGeometry::FixedRangeVolumeProfile { first, second } => {
             let first_x = chart.volume_profile_screen_x(*first, bounds);
             let second_x = chart.volume_profile_screen_x(*second, bounds);
+            let within_x =
+                point.x >= first_x.min(second_x) - T && point.x <= first_x.max(second_x) + T;
             // The dashed range boundaries are the handles. They must be
             // interactive for their full height, not just at the top bar.
+            // The profile body (the range's candles, high to low) selects
+            // it too, so it can be picked up anywhere it is drawn.
             (point.x - first_x).abs() <= T
                 || (point.x - second_x).abs() <= T
-                || (point.y <= 24.0
-                    && point.x >= first_x.min(second_x) - T
-                    && point.x <= first_x.max(second_x) + T)
+                || (within_x && point.y <= 24.0)
+                || (within_x
+                    && chart
+                        .volume_profile_screen_y_span(*first, *second, bounds)
+                        .is_some_and(|(top, bottom)| point.y >= top - T && point.y <= bottom + T))
         }
     }
 }

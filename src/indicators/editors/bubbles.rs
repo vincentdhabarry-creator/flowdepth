@@ -8,7 +8,7 @@ use data::chart::kline::{
 use data::util::format_with_commas;
 use iced::{
     Element,
-    widget::{checkbox, column, pane_grid, text},
+    widget::{button, checkbox, column, pane_grid, text},
 };
 
 pub(super) fn view<'a>(
@@ -434,6 +434,33 @@ pub(super) fn view<'a>(
             basic = basic.push(max_labels);
         }
         basic = basic.push(text("Threshold")).push(threshold_mode);
+        if let Some(current) = bubble_scale.current_threshold {
+            basic = basic.push(
+                text(format!(
+                    "Current threshold: {}",
+                    format_with_commas(current)
+                ))
+                .size(12),
+            );
+            if bubbles.threshold_mode != BubbleThresholdMode::Fixed {
+                let rounded = (current / bubble_scale.step.max(f64::EPSILON)).round()
+                    * bubble_scale.step.max(f64::EPSILON);
+                basic = basic.push(
+                    button(text("Keep as fixed threshold").size(12)).on_press(config_message(
+                        pane,
+                        KlineConfig {
+                            volume_bubbles: data::chart::kline::VolumeBubbleConfig {
+                                threshold_mode: BubbleThresholdMode::Fixed,
+                                min_qty: rounded.max(bubble_scale.step),
+                                ..bubbles
+                            }
+                            .customized(),
+                            ..cfg
+                        },
+                    )),
+                );
+            }
+        }
         if bubbles.threshold_mode != BubbleThresholdMode::Fixed {
             basic = basic.push(display_percentile);
         }
