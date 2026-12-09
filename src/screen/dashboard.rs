@@ -1411,6 +1411,16 @@ impl Dashboard {
             .map(|(_, _, state)| state)
     }
 
+    /// Readings of every loaded candlestick/footprint chart, popouts included.
+    pub fn market_readings(
+        &self,
+        main_window: window::Id,
+    ) -> Vec<crate::chart::kline::MarketReading> {
+        self.iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| state.market_reading())
+            .collect()
+    }
+
     fn iter_all_panes(
         &self,
         main_window: window::Id,

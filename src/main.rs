@@ -12,6 +12,7 @@ mod indicators;
 mod layout;
 mod logger;
 mod market_service;
+mod market_snapshot;
 mod modal;
 mod notify;
 mod power_guard;
@@ -929,6 +930,10 @@ impl Flowsurface {
                         layout_id: None,
                         event: msg,
                     });
+
+                market_snapshot::maybe_write(now, || {
+                    self.active_dashboard().market_readings(main_window_id)
+                });
 
                 return Task::batch(
                     [connectivity_task, chart_tick, startup_task]

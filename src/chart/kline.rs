@@ -37,6 +37,8 @@ use std::{cell::RefCell, sync::Arc, time::Instant};
 
 mod drawing;
 pub use drawing::SharedDrawings;
+mod reading;
+pub use reading::MarketReading;
 mod session_hours;
 mod tpo;
 

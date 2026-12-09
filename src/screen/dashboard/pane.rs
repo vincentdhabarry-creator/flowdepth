@@ -247,6 +247,14 @@ impl State {
         Some((self.stream_pair()?, c.shared_drawings()))
     }
 
+    /// Plain-number summary of a loaded candlestick/footprint chart.
+    pub fn market_reading(&self) -> Option<crate::chart::kline::MarketReading> {
+        let Content::Kline { chart: Some(c), .. } = &self.content else {
+            return None;
+        };
+        c.market_reading()
+    }
+
     /// Mirrors another chart's shared drawings when this pane shows the same
     /// ticker.
     pub fn apply_shared_drawings(
